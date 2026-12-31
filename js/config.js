@@ -20,3 +20,12 @@ export const gemini = {
   model: "gemini-3.1-flash-lite",
   fallbackModel: "gemini-3.5-flash"
 };
+
+// Image host. Only the cloud name and the public upload preset live in the page:
+// neither is a secret, and the preset carries the guardrails. The API secret is
+// never here and must never be added.
+export const cloudinaryConfig = {
+  cloudName: "vf3oiu7u",
+  uploadPreset: "echo_upload",
+  folder: "wasla/echo"
+};

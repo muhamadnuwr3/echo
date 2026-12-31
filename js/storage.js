@@ -16,11 +16,19 @@
 // and new images coexist and a migration is a background job, not a rewrite.
 // ---------------------------------------------------------------------------
 import { db } from "./api.js";
+import { cloudinaryConfig } from "./config.js";
 import {
   doc, setDoc, getDoc, onSnapshot, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 
-export const PROVIDER = "firestore-dataurl";
+export const PROVIDER_FIRESTORE = "firestore-dataurl";
+export const PROVIDER_CLOUDINARY = "cloudinary";
+export const PROVIDER = PROVIDER_FIRESTORE; // the backend new images use
+
+// Which backend new uploads go to. Flip this one line to move new images to
+// Cloudinary; every image already stored keeps resolving through its own
+// provider field, so old and new live side by side with no migration.
+export const BACKEND = PROVIDER_CLOUDINARY;
 
 // Limits are stated in the UI before the user picks a file, not discovered after.
 export const LIMITS = {
@@ -77,6 +85,48 @@ export async function preview(source, kind) {
   return { dataUrl: out.data, bytes: out.bytes, quality: out.quality, width: out.width, height: out.height };
 }
 
+/* ---------------------------- cloudinary backend ----------------------------
+   Unsigned uploads only: the browser never holds a secret. The preset itself
+   carries the guardrails (allowed formats, server-side dimension cap), so a
+   tampered client still cannot store a huge or foreign file.                  */
+function cldBase() {
+  return `https://res.cloudinary.com/${cloudinaryConfig.cloudName}/image/upload`;
+}
+
+export function cloudinaryUrl(publicId, transform) {
+  if (!publicId) return null;
+  return `${cldBase()}/${transform ? transform + "/" : ""}${publicId}`;
+}
+
+async function cloudinaryPut(uid, kind, source) {
+  const limit = LIMITS[kind];
+  const img = await toImage(source);
+  const out = await encode(img, limit.width, limit.height, limit.targetBytes);
+  if (!out.data) throw new Error("مش عارف أجهّز الصورة");
+  const blob = await (await fetch(out.data)).blob();
+  const form = new FormData();
+  form.append("file", blob, `${uid}-${kind}.jpg`);
+  form.append("upload_preset", cloudinaryConfig.uploadPreset);
+  form.append("folder", cloudinaryConfig.folder || "wasla/echo");
+  form.append("public_id", `${uid}_${kind}`);
+  const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudinaryConfig.cloudName}/image/upload`, {
+    method: "POST", body: form
+  });
+  if (!res.ok) {
+    const err = new Error("upload-failed");
+    err.code = "upload-failed";
+    throw err;
+  }
+  const j = await res.json();
+  return {
+    provider: PROVIDER_CLOUDINARY,
+    path: j.public_id,
+    bytes: j.bytes,
+    width: j.width,
+    height: j.height
+  };
+}
+
 // put(uid, kind, fileOrDataUrl) -> descriptor
 export async function put(uid, kind, source) {
   const limit = LIMITS[kind];
@@ -89,7 +139,11 @@ export async function put(uid, kind, source) {
     err.bytes = out.bytes;
     throw err;
   }
-  const base = { provider: PROVIDER, bytes: out.bytes, width: out.width, height: out.height };
+  if (BACKEND === PROVIDER_CLOUDINARY) {
+    return cloudinaryPut(uid, kind, source);
+  }
+
+  const base = { provider: PROVIDER_FIRESTORE, bytes: out.bytes, width: out.width, height: out.height };
 
   if (kind === "thumb") {
     return { ...base, inline: out.data };
@@ -98,7 +152,7 @@ export async function put(uid, kind, source) {
   const path = `users/${uid}/media/${kind}`;
   await setDoc(doc(db, "users", uid, "media", kind), {
     data: out.data,
-    provider: PROVIDER,
+    provider: PROVIDER_FIRESTORE,
     bytes: out.bytes,
     width: out.width,
     height: out.height,
@@ -111,7 +165,8 @@ export async function put(uid, kind, source) {
 export async function read(descriptor) {
   if (!descriptor) return null;
   if (descriptor.inline) return descriptor.inline;
-  if (descriptor.provider === PROVIDER && descriptor.path) {
+  if (descriptor.provider === PROVIDER_CLOUDINARY) return cloudinaryUrl(descriptor.path);
+  if (descriptor.provider === PROVIDER_FIRESTORE && descriptor.path) {
     const parts = String(descriptor.path).split("/");
     const snap = await getDoc(doc(db, parts[0], parts[1], parts[2], parts[3]));
     return snap.exists() ? snap.data().data || null : null;
@@ -123,7 +178,8 @@ export async function read(descriptor) {
 export function watch(descriptor, cb) {
   if (!descriptor) { cb(null); return () => {}; }
   if (descriptor.inline) { cb(descriptor.inline); return () => {}; }
-  if (descriptor.provider === PROVIDER && descriptor.path) {
+  if (descriptor.provider === PROVIDER_CLOUDINARY) { cb(cloudinaryUrl(descriptor.path)); return () => {}; }
+  if (descriptor.provider === PROVIDER_FIRESTORE && descriptor.path) {
     const parts = String(descriptor.path).split("/");
     return onSnapshot(doc(db, parts[0], parts[1], parts[2], parts[3]), (s) =>
       cb(s.exists() ? s.data().data || null : null)
@@ -135,7 +191,11 @@ export function watch(descriptor, cb) {
 
 // Small helper the rest of the app uses for avatars: always the thumbnail.
 export function thumbOf(userDoc) {
-  return userDoc?.thumb?.inline || null;
+  const t = userDoc?.thumb;
+  if (!t) return null;
+  if (t.inline) return t.inline;
+  if (t.provider === PROVIDER_CLOUDINARY && t.path) return cloudinaryUrl(t.path, "c_fill,w_96,h_96,q_auto,f_auto");
+  return null;
 }
 
 export function limitsText() {
