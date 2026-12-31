@@ -6,12 +6,25 @@ import {
   watchUser, watchUsers, updateProfileFields, claimUsername, releaseUsername,
   watchFollowing, watchFollowers, setFollow, watchUserPosts,
   setPostLike, editPost, deletePost, editComment, deleteComment,
-  notify, watchNotifications, markNotificationRead, markAllNotificationsRead, deleteNotification
+  notify, watchNotifications, markNotificationRead, markAllNotificationsRead, deleteNotification,
+  watchCommunities, watchCommunity, watchCommunityMembers, watchCommunityPosts,
+  createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity
 } from "./api.js";
 import { generateSummary, aiEnabled } from "./ai.js";
 import * as storage from "./storage.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
+// Every element is wired through here. A missing element is skipped instead of
+// throwing: a page that lands without its script, or a script that lands before
+// its page, then costs one feature rather than the whole app. That is exactly
+// how a half-landed deploy took the site down twice.
+function on(target, event, fn, opts) {
+  const node = typeof target === "string" ? $(target) : target;
+  if (!node) return null;
+  node.addEventListener(event, fn, opts);
+  return node;
+}
+
 const el = (tag, cls, text) => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -41,7 +54,9 @@ const state = {
   profilePhoto: null, profileCover: null, followers: 0, following: 0,
   editPhoto: null, editCover: null, punsubs: [],
   notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
-  searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed"
+  searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
+  communities: [], communityId: null, community: null, communityPosts: [], communityMembers: [],
+  communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed"
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -256,9 +271,191 @@ function openSearch(from) {
   ensureCommentIndex();
 }
 
+
+/* ------------------------------ communities ------------------------------ */
+//
+// A community is a name, a description and a member list. Its discussions are
+// ordinary posts carrying a communityId, so everything inside one, the summary,
+// the comments, the replies, the likes and the notifications, is the same code
+// as outside. Nothing here duplicates the discussion.
+
+function openCommunities() {
+  show("communities");
+  renderCommunities();
+}
+
+function renderCommunities() {
+  const list = $("#comm-list");
+  if (!list) return;
+  list.innerHTML = "";
+  $("#comm-new").hidden = !state.user;
+  if (!state.communities.length) {
+    list.append(el("div", "empty", "لسه مفيش مجتمعات. اعمل أول واحد."));
+    return;
+  }
+  state.communities.forEach((c) => {
+    const card = el("div", "comm-card");
+    card.append(el("div", "comm-name", c.name || "مجتمع"));
+    if (c.description) card.append(el("div", "comm-desc", c.description));
+    const foot = el("div", "comm-foot");
+    foot.append(el("span", "comm-pill", (c.memberCount || 0) + " عضو"));
+    foot.append(el("span", null, "أسسه " + (c.ownerName || "مستخدم")));
+    card.append(foot);
+    card.addEventListener("click", () => openCommunity(c.id));
+    list.append(card);
+  });
+}
+
+function stopCommunityWatching() {
+  state.communityUnsubs.forEach((u) => { try { u(); } catch {} });
+  state.communityUnsubs = [];
+}
+
+function openCommunity(id) {
+  stopCommunityWatching();
+  state.communityId = id;
+  state.community = null;
+  state.communityPosts = [];
+  state.communityMembers = [];
+  show("community");
+  renderCommunity();
+  state.communityUnsubs.push(watchCommunity(id, (c) => { state.community = c; renderCommunity(); }));
+  state.communityUnsubs.push(watchCommunityMembers(id, (m) => { state.communityMembers = m; renderCommunity(); }));
+  state.communityUnsubs.push(watchCommunityPosts(id, (p) => { state.communityPosts = p; renderCommunity(); }));
+}
+
+function renderCommunity() {
+  const c = state.community;
+  if (!c) return;
+  const isOwner = state.user && c.ownerId === state.user.uid;
+  const isMember = state.communityMembers.some((m) => m.id === state.user?.uid);
+  $("#c-name").textContent = c.name || "مجتمع";
+  $("#c-desc").textContent = c.description || "";
+  const meta = $("#c-meta");
+  meta.innerHTML = "";
+  meta.append(el("span", "comm-pill", (c.memberCount || 0) + " عضو"));
+  meta.append(el("span", null, "أسسه " + (c.ownerName || "مستخدم")));
+
+  const actions = $("#c-actions");
+  actions.innerHTML = "";
+  if (state.user) {
+    const b = el("button", "btn" + (isMember ? " ghost" : ""), isMember ? "خروج من المجتمع" : "انضمام");
+    b.type = "button";
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        if (isMember) await leaveCommunity(c.id);
+        else await joinCommunity(c.id);
+      } catch (ex) {
+        alert(ex?.message || "مش عارف أكمّل");
+      } finally { b.disabled = false; }
+    });
+    actions.append(b);
+  }
+  if (isOwner) {
+    const e = el("button", "btn ghost", "تعديل");
+    e.type = "button";
+    e.addEventListener("click", () => openCommunityModal(c));
+    actions.append(e);
+    const d = el("button", "btn ghost", "حذف المجتمع");
+    d.type = "button";
+    d.addEventListener("click", async () => {
+      if (!confirm("تحذف المجتمع؟ النقاشات اللي جواه هتفضل موجودة في الفيد.")) return;
+      d.disabled = true;
+      try {
+        await deleteCommunity(c.id);
+        stopCommunityWatching();
+        state.communityId = null; state.community = null;
+        openCommunities();
+      } catch (ex) {
+        alert(ex?.message || "مش عارف أحذف");
+      } finally { d.disabled = false; }
+    });
+    actions.append(d);
+  }
+  $("#c-post-new").hidden = !state.user;
+  $("#c-members-count").textContent = state.communityMembers.length ? "· " + state.communityMembers.length : "";
+
+  const mem = $("#c-members");
+  mem.innerHTML = "";
+  if (!state.communityMembers.length) mem.append(el("div", "profile-empty", "لسه محدش انضم."));
+  state.communityMembers.forEach((m) => {
+    const chip = el("div", "c-member");
+    chip.append(avatarFor(m.id, m.displayName, "av"));
+    chip.append(el("span", null, m.displayName || "مستخدم"));
+    mem.append(chip);
+  });
+
+  const box = $("#c-posts");
+  box.innerHTML = "";
+  if (!state.communityPosts.length) {
+    box.append(el("div", "empty", "لسه مفيش نقاش في المجتمع ده."));
+  } else {
+    state.communityPosts.forEach((d) => {
+      const card = el("div", "post-card");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
+      const who = el("div", "author-row");
+      who.append(avatarFor(d.authorId, d.authorName));
+      who.append(el("span", "author-name", d.authorName || "مستخدم"));
+      card.append(who);
+      card.append(el("div", "post-title", d.title));
+      if (d.body) card.append(el("div", "post-preview", d.body));
+      const meta2 = el("div", "post-meta");
+      meta2.append(el("span", null, `${d.commentCount || 0} تعليق`));
+      meta2.append(el("span", null, "·"));
+      meta2.append(el("span", null, timeAgo(d.lastActivityAt)));
+      card.append(meta2);
+      card.addEventListener("click", () => openPost(d.id));
+      box.append(card);
+    });
+  }
+}
+
+function openCommunityModal(c) {
+  state.editingCommunity = c || null;
+  $("#comm-modal-title").textContent = c ? "تعديل المجتمع" : "مجتمع جديد";
+  $("#comm-name").value = c ? (c.name || "") : "";
+  $("#comm-desc").value = c ? (c.description || "") : "";
+  $("#comm-error").textContent = "";
+  $("#comm-modal").hidden = false;
+  $("#comm-name").focus();
+}
+
+on("#nav-communities", "click", () => openCommunities());
+on("#comm-back", "click", () => show("feed"));
+on("#c-back", "click", () => { stopCommunityWatching(); state.communityId = null; openCommunities(); });
+on("#comm-new", "click", () => openCommunityModal(null));
+on("#comm-cancel", "click", () => { $("#comm-modal").hidden = true; });
+on("#c-post-new", "click", () => openComposer(state.communityId));
+on("#comm-save", "click", async () => {
+  const name = $("#comm-name").value.trim();
+  const description = $("#comm-desc").value.trim();
+  const err = $("#comm-error");
+  err.textContent = "";
+  if (name.length < 2) { err.textContent = "الاسم لازم يكون حرفين على الأقل."; return; }
+  if (name.length > 60) { err.textContent = "الاسم طويل أوي."; return; }
+  if (description.length > 300) { err.textContent = "الوصف أطول من ٣٠٠ حرف."; return; }
+  const btn = $("#comm-save");
+  btn.disabled = true;
+  try {
+    if (state.editingCommunity) {
+      await editCommunity(state.editingCommunity.id, { name, description });
+      $("#comm-modal").hidden = true;
+    } else {
+      const id = await createCommunity({ name, description });
+      $("#comm-modal").hidden = true;
+      openCommunity(id);
+      return;
+    }
+  } catch (ex) {
+    err.textContent = ex?.message || "مش عارف أحفظ";
+  } finally { btn.disabled = false; }
+});
+
 function show(screen) {
   state.screen = screen;
-  ["auth", "feed", "post", "profile", "notif", "search"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+  ["auth", "feed", "post", "profile", "notif", "search", "communities", "community"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -272,7 +469,7 @@ function stopWatching() {
 }
 
 /* --------------------------------- auth --------------------------------- */
-$("#auth-form").addEventListener("submit", async (e) => {
+on("#auth-form", "submit", async (e) => {
   e.preventDefault();
   const mode = $("#auth-mode").value;
   const email = $("#auth-email").value.trim();
@@ -308,7 +505,7 @@ function friendlyAuthError(ex) {
   return ex?.message || "حصلت مشكلة، جرّب تاني.";
 }
 
-$("#auth-toggle").addEventListener("click", () => {
+on("#auth-toggle", "click", () => {
   const modeEl = $("#auth-mode");
   const up = modeEl.value === "up";
   modeEl.value = up ? "in" : "up";
@@ -318,7 +515,7 @@ $("#auth-toggle").addEventListener("click", () => {
   $("#auth-error").textContent = "";
 });
 
-$("#topbar-user").addEventListener("click", () => {
+on("#topbar-user", "click", () => {
   if (!state.user) { show("auth"); return; }
   openProfile(state.user.uid);
 });
@@ -378,6 +575,13 @@ function renderFeed() {
     if (d.authorId && !state.users[d.authorId]) nm.append(el("span", "gone-tag", " · حساب محذوف"));
     who.append(nm);
     card.append(who);
+    if (d.communityId) {
+      const c = state.communities.find((x) => x.id === d.communityId);
+      if (c) {
+        const chip = el("span", "comm-chip", "مجتمع: " + (c.name || ""));
+        card.append(chip);
+      }
+    }
     card.append(el("div", "post-title", d.title));
     if (d.body) card.append(el("div", "post-preview", d.body));
     const meta = el("div", "post-meta");
@@ -392,36 +596,38 @@ function renderFeed() {
   });
 }
 
-$("#fab-new").addEventListener("click", () => {
+function openComposer(communityId) {
   $("#new-form").reset();
+  state.postCommunity = communityId || null;
   $("#new-modal").hidden = false;
   $("#new-title").focus();
-});
-$("#new-cancel").addEventListener("click", () => { $("#new-modal").hidden = true; });
-$("#search-btn").addEventListener("click", () => openSearch(state.screen));
-$("#search-back").addEventListener("click", () => show(state.searchBack || "feed"));
-$("#search-input").addEventListener("input", () => {
+}
+on("#fab-new", "click", () => openComposer(null));
+on("#new-cancel", "click", () => { $("#new-modal").hidden = true; });
+on("#search-btn", "click", () => openSearch(state.screen));
+on("#search-back", "click", () => show(state.searchBack || "feed"));
+on("#search-input", "input", () => {
   $("#search-clear").hidden = !$("#search-input").value;
   clearTimeout(state.searchTimer);
   state.searchTimer = setTimeout(renderSearch, 180);
 });
-$("#search-clear").addEventListener("click", () => {
+on("#search-clear", "click", () => {
   $("#search-input").value = "";
   $("#search-clear").hidden = true;
   renderSearch();
   $("#search-input").focus();
 });
-$("#search-input").addEventListener("search", () => renderSearch());
-$("#search-input").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.target.value = ""; renderSearch(); } });
+on("#search-input", "search", () => renderSearch());
+on("#search-input", "keydown", (e) => { if (e.key === "Escape") { e.target.value = ""; renderSearch(); } });
 
-$("#new-form").addEventListener("submit", async (e) => {
+on("#new-form", "submit", async (e) => {
   e.preventDefault();
   const title = $("#new-title").value.trim();
   const body = $("#new-body").value.trim();
   if (!title) return;
   $("#new-submit").disabled = true;
   try {
-    const id = await createDiscussion({ title, body });
+    const id = await createDiscussion({ title, body, communityId: state.postCommunity });
     $("#new-modal").hidden = true;
     openPost(id);
   } catch (ex) {
@@ -431,14 +637,18 @@ $("#new-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("#post-back").addEventListener("click", () => {
+on("#post-back", "click", () => {
   stopWatching();
   state.postId = null; state.post = null; state.comments = []; state.summary = null;
-  show("feed");
+  const back = state.postBack;
+  state.postBack = "feed";
+  if (back === "community" && state.communityId) openCommunity(state.communityId);
+  else show("feed");
 });
 
 /* ------------------------------ discussion ------------------------------ */
 function openPost(postId) {
+  if (state.screen && state.screen !== "post") state.postBack = state.screen;
   stopWatching();
   state.postId = postId;
   state.post = null; state.comments = []; state.summary = null;
@@ -833,13 +1043,13 @@ function setReply(c) {
   $("#reply-chip-text").textContent = `بترد على ${c.authorName || "مستخدم"}: ${c.body.slice(0, 36)}…`;
   $("#comment-input").focus();
 }
-$("#reply-cancel").addEventListener("click", () => {
+on("#reply-cancel", "click", () => {
   state.replyTo = null;
   $("#reply-chip").hidden = true;
 });
-$("#visitor-login").addEventListener("click", () => show("auth"));
+on("#visitor-login", "click", () => show("auth"));
 
-$("#comment-form").addEventListener("submit", async (e) => {
+on("#comment-form", "submit", async (e) => {
   e.preventDefault();
   const input = $("#comment-input");
   const body = input.value.trim();
@@ -899,7 +1109,7 @@ function openSources(ids) {
   const first = $(".comment.hl");
   if (first) first.scrollIntoView({ behavior: "smooth", block: "center" });
 }
-$("#source-sheet-close").addEventListener("click", () => {
+on("#source-sheet-close", "click", () => {
   $("#source-sheet").hidden = true;
   state.highlight = new Set();
   renderComments();
@@ -1112,7 +1322,7 @@ function renderProfile() {
   state.profilePosts.forEach((d) => list.append(profilePostCard(d)));
 }
 
-$("#profile-back").addEventListener("click", () => { stopProfileWatch(); show("feed"); });
+on("#profile-back", "click", () => { stopProfileWatch(); show("feed"); });
 
 /* --------------------------------- editing ------------------------------- */
 function openEdit() {
@@ -1131,7 +1341,7 @@ function openEdit() {
   $("#edit-error").textContent = "";
   $("#edit-modal").hidden = false;
 }
-$("#edit-cancel").addEventListener("click", () => { $("#edit-modal").hidden = true; });
+on("#edit-cancel", "click", () => { $("#edit-modal").hidden = true; });
 
 async function handlePick(input, kind) {
   const file = input.files?.[0];
@@ -1161,10 +1371,10 @@ async function handlePick(input, kind) {
     st.textContent = "مش عارف أقرا الصورة دي.";
   }
 }
-$("#edit-photo-file").addEventListener("change", (e) => handlePick(e.target, "photo"));
-$("#edit-cover-file").addEventListener("change", (e) => handlePick(e.target, "cover"));
+on("#edit-photo-file", "change", (e) => handlePick(e.target, "photo"));
+on("#edit-cover-file", "change", (e) => handlePick(e.target, "cover"));
 
-$("#edit-save").addEventListener("click", async () => {
+on("#edit-save", "click", async () => {
   if (!state.user) return;
   const uid = state.user.uid;
   const name = $("#edit-name").value.trim();
@@ -1270,16 +1480,16 @@ function watchMyNotifications() {
   });
 }
 
-$("#bell").addEventListener("click", () => {
+on("#bell", "click", () => {
   if (!state.user) { show("auth"); return; }
   show("notif");
   renderNotif();
 });
-$("#notif-back").addEventListener("click", () => show("feed"));
+on("#notif-back", "click", () => show("feed"));
 
 // edit the discussion you own
-$("#edit-post-cancel").addEventListener("click", () => { $("#edit-post-modal").hidden = true; });
-$("#edit-post-form").addEventListener("submit", async (e) => {
+on("#edit-post-cancel", "click", () => { $("#edit-post-modal").hidden = true; });
+on("#edit-post-form", "submit", async (e) => {
   e.preventDefault();
   const title = $("#edit-post-title").value.trim();
   const body = $("#edit-post-body").value.trim();
@@ -1321,6 +1531,7 @@ watchAuth((user) => {
   }));
   watchMyNotifications();
   renderBell();
+  state.unsubs.push(watchCommunities((rows) => { state.communities = rows; if (state.screen === "communities") renderCommunities(); }));
   state.unsubs.push(watchUsers((map) => {
     state.users = map;
     renderFeed();

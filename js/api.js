@@ -72,7 +72,7 @@ export function watchDiscussions(cb) {
   );
 }
 
-export async function createDiscussion({ title, body }) {
+export async function createDiscussion({ title, body, communityId }) {
   const u = auth.currentUser;
   const ref = doc(collection(db, "posts"));
   await setDoc(ref, {
@@ -85,7 +85,7 @@ export async function createDiscussion({ title, body }) {
     createdAt: serverTimestamp(),
     lastActivityAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-    communityId: null,
+    communityId: communityId || null,
     visibility: "public"
   });
   return ref.id;
@@ -149,6 +149,99 @@ export async function toggleLike(postId, commentId, like) {
   });
 }
 
+
+/* ------------------------------ communities ------------------------------ */
+// A community is a name, a description and a member list. Its discussions are
+// ordinary posts that carry a communityId, so the summary, the comments, the
+// likes and the notifications inside a community are the same code as outside.
+export function watchCommunities(cb) {
+  const q = query(collection(db, "communities"), orderBy("createdAt", "desc"), limit(100));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() })), null),
+    (err) => cb([], err));
+}
+
+export function watchCommunity(id, cb) {
+  return onSnapshot(doc(db, "communities", id), (s) => cb(s.exists() ? { id: s.id, ...s.data() } : null));
+}
+
+export function watchCommunityMembers(id, cb) {
+  const q = query(collection(db, "communities", id, "members"), limit(200));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
+}
+
+// One equality filter and no orderBy, so there is no composite index to create;
+// at most 50 discussions come back and the newest activity is sorted in memory.
+export function watchCommunityPosts(id, cb) {
+  const q = query(collection(db, "posts"), where("communityId", "==", id), limit(50));
+  return onSnapshot(q, (snap) => {
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const ms = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : 0);
+    rows.sort((x, y) => ms(y.lastActivityAt) - ms(x.lastActivityAt));
+    cb(rows);
+  });
+}
+
+export async function createCommunity({ name, description }) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const ref = doc(collection(db, "communities"));
+  const batch = writeBatch(db);
+  batch.set(ref, {
+    name: name.trim(),
+    description: description.trim(),
+    ownerId: u.uid,
+    ownerName: u.displayName || "مستخدم",
+    memberCount: 1,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  // The creator is the first member, in the same commit, so a community can
+  // never exist with a count that disagrees with its member list.
+  batch.set(doc(db, "communities", ref.id, "members", u.uid), {
+    displayName: u.displayName || "مستخدم",
+    joinedAt: serverTimestamp()
+  });
+  await batch.commit();
+  return ref.id;
+}
+
+export async function joinCommunity(id) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const batch = writeBatch(db);
+  batch.set(doc(db, "communities", id, "members", u.uid), {
+    displayName: u.displayName || "مستخدم",
+    joinedAt: serverTimestamp()
+  });
+  batch.update(doc(db, "communities", id), { memberCount: increment(1) });
+  await batch.commit();
+}
+
+export async function leaveCommunity(id) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "communities", id, "members", u.uid));
+  batch.update(doc(db, "communities", id), { memberCount: increment(-1) });
+  await batch.commit();
+}
+
+export async function editCommunity(id, { name, description }) {
+  await updateDoc(doc(db, "communities", id), {
+    name: name.trim(), description: description.trim(), updatedAt: serverTimestamp()
+  });
+}
+
+// Firestore never deletes a subcollection with its parent, so the member list
+// goes first. The discussions inside stay: they are public discussions, and
+// deleting a community should not quietly destroy other people's words.
+export async function deleteCommunity(id) {
+  const snap = await getDocs(query(collection(db, "communities", id, "members"), limit(400)));
+  const batch = writeBatch(db);
+  snap.docs.forEach((d) => batch.delete(d.ref));
+  batch.delete(doc(db, "communities", id));
+  await batch.commit();
+}
 
 /* ------------------------- profiles and following ------------------------ */
 export function watchUser(uid, cb) {
