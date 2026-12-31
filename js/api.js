@@ -75,7 +75,9 @@ export function watchDiscussions(cb) {
 export async function createDiscussion({ title, body, communityId }) {
   const u = auth.currentUser;
   const ref = doc(collection(db, "posts"));
-  await setDoc(ref, {
+  const batch = writeBatch(db);
+  batch.set(doc(db, "rate", u.uid), { lastPost: serverTimestamp() }, { merge: true });
+  batch.set(ref, {
     kind: "discussion",
     title: title.trim(),
     body: body.trim(),
@@ -88,6 +90,7 @@ export async function createDiscussion({ title, body, communityId }) {
     communityId: communityId || null,
     visibility: "public"
   });
+  await batch.commit();
   return ref.id;
 }
 
@@ -135,6 +138,9 @@ export async function addComment(postId, { body, parentId = null, rootId = null 
       createdAt: serverTimestamp()
     });
     tx.update(postRef, { commentCount: n, lastActivityAt: serverTimestamp() });
+    // The rate limit reads this timestamp, and it moves in the same commit as
+    // the comment, so it cannot be skipped.
+    tx.set(doc(db, "rate", u.uid), { lastComment: serverTimestamp() }, { merge: true });
   });
   return cRef.id;
 }
@@ -149,6 +155,137 @@ export async function toggleLike(postId, commentId, like) {
   });
 }
 
+
+/* ------------------------- messages, blocks, reports ---------------------- */
+//
+// A chat id is the two uids sorted and joined by "__", so both people compute
+// the same document without a lookup and a rule can read the pair back out.
+// Nothing here listens in the background: the conversation list listens while
+// the messages screen is open, a thread listens while it is open, and both stop
+// when they close. Sending is two writes, one message and one chat summary.
+
+export function chatIdFor(a, b) {
+  return [a, b].sort().join("__");
+}
+
+export function watchChats(uid, cb) {
+  const q = query(collection(db, "chats"), where("members", "array-contains", uid), limit(50));
+  return onSnapshot(q, (snap) => {
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const ms = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : 0);
+    rows.sort((x, y) => ms(y.lastAt) - ms(x.lastAt));
+    cb(rows);
+  });
+}
+
+export function watchMessages(cid, cb) {
+  const q = query(collection(db, "chats", cid, "messages"), orderBy("createdAt", "asc"), limit(100));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
+}
+
+export async function sendMessage(cid, otherUid, text, names) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const clean = String(text || "").trim().slice(0, 2000);
+  if (!clean) return;
+  const chatRef = doc(db, "chats", cid);
+  const batch = writeBatch(db);
+  batch.set(doc(collection(db, "chats", cid, "messages")), {
+    senderId: u.uid, text: clean, createdAt: serverTimestamp()
+  });
+  // The chat document is created by the first message, so an empty conversation
+  // never exists and costs nothing.
+  batch.set(chatRef, {
+    members: [u.uid, otherUid],
+    names: names || {},
+    lastText: clean.slice(0, 120),
+    lastAt: serverTimestamp(),
+    lastSender: u.uid,
+    unread: { [otherUid]: increment(1) }
+  }, { merge: true });
+  await batch.commit();
+}
+
+export async function markChatRead(cid, uid) {
+  await setDoc(doc(db, "chats", cid), { unread: { [uid]: 0 } }, { merge: true });
+}
+
+export async function blockUser(blockerUid, targetUid) {
+  await setDoc(doc(db, "blocks", blockerUid, "targets", targetUid), { createdAt: serverTimestamp() });
+}
+
+export async function unblockUser(blockerUid, targetUid) {
+  await deleteDoc(doc(db, "blocks", blockerUid, "targets", targetUid));
+}
+
+export function watchBlocked(uid, cb) {
+  return onSnapshot(collection(db, "blocks", uid, "targets"), (snap) => {
+    cb(new Set(snap.docs.map((d) => d.id)));
+  }, () => cb(new Set()));
+}
+
+export async function fileReport({ targetType, targetId, targetOwnerId, reason }) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const ref = doc(collection(db, "reports"));
+  await setDoc(ref, {
+    reporterId: u.uid,
+    reporterName: u.displayName || "مستخدم",
+    targetType, targetId, targetOwnerId: targetOwnerId || null,
+    reason: String(reason || "").trim().slice(0, 500),
+    status: "open",
+    createdAt: serverTimestamp()
+  });
+  return ref.id;
+}
+
+
+/* ------------------------------- moderation ------------------------------ */
+export function watchSuspended(uid, cb) {
+  return onSnapshot(doc(db, "suspended", uid), (s) => cb(s.exists() ? s.data() : null), () => cb(null));
+}
+
+export function watchReports(cb) {
+  const q = query(collection(db, "reports"), where("status", "==", "open"), limit(100));
+  return onSnapshot(q, (snap) => {
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const ms = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : 0);
+    rows.sort((x, y) => ms(y.createdAt) - ms(x.createdAt));
+    cb(rows);
+  }, () => cb([]));
+}
+
+// Hiding keeps the words but takes them out of sight; removing deletes them.
+export async function hideContent({ postId, commentId }) {
+  const ref = commentId ? doc(db, "posts", postId, "comments", commentId) : doc(db, "posts", postId);
+  await updateDoc(ref, { hidden: true, hiddenAt: serverTimestamp() });
+}
+
+export async function unhideContent({ postId, commentId }) {
+  const ref = commentId ? doc(db, "posts", postId, "comments", commentId) : doc(db, "posts", postId);
+  await updateDoc(ref, { hidden: false });
+}
+
+export async function removeContent({ postId, commentId }) {
+  const ref = commentId ? doc(db, "posts", postId, "comments", commentId) : doc(db, "posts", postId);
+  await deleteDoc(ref);
+}
+
+export async function suspendUser(uid, reason) {
+  await setDoc(doc(db, "suspended", uid), {
+    reason: String(reason || "").slice(0, 300),
+    by: auth.currentUser?.uid || null,
+    at: serverTimestamp()
+  });
+}
+
+export async function unsuspendUser(uid) {
+  await deleteDoc(doc(db, "suspended", uid));
+}
+
+export async function resolveReport(id, status) {
+  await updateDoc(doc(db, "reports", id), { status: status || "closed" });
+}
 
 /* ------------------------------ communities ------------------------------ */
 // A community is a name, a description and a member list. Its discussions are
