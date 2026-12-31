@@ -395,7 +395,7 @@ function renderCommunity() {
     const d = el("button", "btn ghost", "حذف المجتمع");
     d.type = "button";
     d.addEventListener("click", async () => {
-      if (!confirm("تحذف المجتمع؟ النقاشات اللي جواه هتفضل موجودة في الفيد.")) return;
+      if (!(await askConfirm("تحذف المجتمع؟ النقاشات اللي جواه هتفضل موجودة في الفيد."))) return;
       d.disabled = true;
       try {
         await deleteCommunity(c.id);
@@ -480,7 +480,7 @@ function renderCommunity() {
         x.type = "button";
         x.setAttribute("aria-label", "إزالة " + (m.displayName || "") + " من المجتمع");
         x.addEventListener("click", async () => {
-          if (!confirm("تشيل " + (m.displayName || "العضو") + " من المجتمع؟")) return;
+          if (!(await askConfirm("تشيل " + (m.displayName || "العضو") + " من المجتمع؟"))) return;
           x.disabled = true;
           try { await removeMember(c.id, m.id); }
           catch (ex) { toast(ex?.message || "مش عارف أشيله"); }
@@ -702,10 +702,13 @@ function renderChat() {
     });
   const blocked = state.blocked.has(state.chatOther);
   const note = $("#chat-note");
-  note.hidden = !blocked;
-  note.textContent = blocked ? "أنت حاظر الشخص ده. مش هتقدر تبعتله رسايل، وهو مش هيعرف." : "";
-  $("#msg-input").disabled = blocked;
-  $("#msg-submit").disabled = blocked;
+  const suspended = Boolean(state.suspended);
+  note.hidden = !(blocked || suspended);
+  note.textContent = blocked
+    ? "أنت حاظر الشخص ده. مش هتقدر تبعتله رسايل، وهو مش هيعرف."
+    : (suspended ? "حسابك موقوف، فمش قادر تبعت رسائل دلوقتي." : "");
+  $("#msg-input").disabled = blocked || suspended;
+  $("#msg-submit").disabled = blocked || suspended;
   $("#chat-block").textContent = blocked ? "إلغاء الحظر" : "حظر";
   const scroller = document.scrollingElement || document.documentElement;
   window.scrollTo(0, document.body.scrollHeight);
@@ -805,9 +808,18 @@ on("#msg-form", "submit", async (e) => {
     // Either way the person is told only that this message did not go through
     // to this person: the app never says who blocked whom.
     const denied = ex?.code === "permission-denied" || ex?.message === "Missing or insufficient permissions.";
-    chatNotice(denied
-      ? `مش قادر تبعت لـ${otherName(state.chatOther)} دلوقتي، والرسالة مامشيتش.`
-      : `الرسالة مامشيتش. ${ex?.message && !/permission/i.test(ex.message) ? ex.message : "جرّب تاني بعد شوية."}`);
+    if (ex?.code === "app/message-too-fast") {
+      chatNotice("استنى لحظة قبل ما تبعت رسالة تانية.");
+    } else if (denied && state.suspended) {
+      // The person can see their own suspension, so this says it plainly. When
+      // the other side is the suspended one, the app says only that the message
+      // did not go through: who is suspended is not the sender's business.
+      chatNotice("حسابك موقوف، فمش قادر تبعت رسائل دلوقتي.");
+    } else {
+      chatNotice(denied
+        ? `مش قادر تبعت لـ${otherName(state.chatOther)} دلوقتي، والرسالة مامشيتش.`
+        : `الرسالة مامشيتش. ${ex?.message && !/permission/i.test(ex.message) ? ex.message : "جرّب تاني بعد شوية."}`);
+    }
   } finally {
     $("#msg-submit").disabled = state.blocked.has(state.chatOther);
   }
@@ -1067,6 +1079,34 @@ function chatNotice(message) {
   if (!note) { toast(text); return; }
   note.textContent = text;
   note.hidden = !text;
+}
+
+// A yes/no question in the app's own styling. The browser's confirm() box shows
+// the site's address, cannot be styled, and in the Android app it appears as a
+// system dialog over the page, which is the same thing that made a refused
+// message look broken.
+function askConfirm(message) {
+  return new Promise((resolve) => {
+    const modal = $("#confirm-modal");
+    const text = $("#confirm-text");
+    if (!modal || !text) { resolve(window.confirm(message)); return; }
+    text.textContent = message;
+    modal.hidden = false;
+    const done = (answer) => {
+      modal.hidden = true;
+      $("#confirm-yes").removeEventListener("click", yes);
+      $("#confirm-no").removeEventListener("click", no);
+      document.removeEventListener("keydown", onKey);
+      resolve(answer);
+    };
+    const yes = () => done(true);
+    const no = () => done(false);
+    const onKey = (e) => { if (e.key === "Escape") done(false); };
+    $("#confirm-yes").addEventListener("click", yes);
+    $("#confirm-no").addEventListener("click", no);
+    document.addEventListener("keydown", onKey);
+    $("#confirm-no").focus();
+  });
 }
 
 function show(screen) {
@@ -1431,7 +1471,7 @@ function renderOwnerBar() {
     const msg = n
       ? `هيتشال النقاش و${n} تعليق معاه. مش ممكن ترجع بعده. متأكد؟`
       : "هيتشال النقاش. مش ممكن ترجع بعده. متأكد؟";
-    if (!confirm(msg)) return;
+    if (!(await askConfirm(msg))) return;
     del.disabled = true;
     try {
       await deletePost(p.id);
@@ -1712,7 +1752,7 @@ function renderComments() {
       const db = el("button", "danger", "حذف");
       db.type = "button";
       db.addEventListener("click", async () => {
-        if (!confirm(c.parentId ? "هيتشال الرد. متأكد؟" : "هيتشال التعليق وردوده. متأكد؟")) return;
+        if (!(await askConfirm(c.parentId ? "هيتشال الرد. متأكد؟" : "هيتشال التعليق وردوده. متأكد؟"))) return;
         db.disabled = true;
         try {
           const kids = state.comments.filter((x) => x.parentId === c.id);
@@ -3549,7 +3589,7 @@ function renderSessions() {
 
 on("#sessions-out-all", "click", async () => {
   if (!state.user) return;
-  if (!confirm("هتخرج من كل الأجهزة، بما فيها الجهاز ده. متأكد؟")) return;
+  if (!(await askConfirm("هتخرج من كل الأجهزة، بما فيها الجهاز ده. متأكد؟"))) return;
   const btn = $("#sessions-out-all");
   btn.disabled = true;
   try {

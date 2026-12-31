@@ -188,13 +188,24 @@ export function watchMessages(cid, cb) {
   return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
 }
 
+let lastSentAt = 0;
+
 export async function sendMessage(cid, otherUid, text, names, image) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const clean = String(text || "").trim().slice(0, 2000);
   if (!clean && !image) return;
+  // One message a second, checked here so the person gets a sentence instead of
+  // a permission error, and again in the rules so a script cannot skip it.
+  const now = Date.now();
+  if (now - lastSentAt < 1000) {
+    const err = new Error("استنى لحظة قبل ما تبعت رسالة تانية.");
+    err.code = "app/message-too-fast";
+    throw err;
+  }
   const chatRef = doc(db, "chats", cid);
   const batch = writeBatch(db);
+  batch.set(doc(db, "rate", u.uid), { lastMessage: serverTimestamp() }, { merge: true });
   batch.set(doc(collection(db, "chats", cid, "messages")), {
     senderId: u.uid, text: clean, createdAt: serverTimestamp(), image: image || null
   });
@@ -215,6 +226,7 @@ export async function sendMessage(cid, otherUid, text, names, image) {
     unread: { [otherUid]: increment(1) }
   }, { merge: true });
   await batch.commit();
+  lastSentAt = Date.now();
 }
 
 // Clearing a message from one person's own view. The other side keeps theirs:
