@@ -1967,7 +1967,8 @@ function parseMusicLink(raw) {
     return {
       host: "youtube",
       url: `https://www.youtube.com/watch?v=${id}`,
-      embed: `https://www.youtube.com/embed/${id}?rel=0&modestbranding=1`,
+      // autoplay is safe here: the player is only ever created by a tap.
+      embed: `https://www.youtube.com/embed/${id}?rel=0&modestbranding=1&autoplay=1`,
       label: "يوتيوب"
     };
   }
@@ -2165,7 +2166,7 @@ if (musicField) {
     const st = $("#edit-music-status");
     if (!st) return;
     const res = parseMusicLink(musicField.value);
-    if (res.empty) { st.textContent = ""; st.className = "img-status"; return; }
+    if (res.empty) { st.textContent = "من غير أغنية."; st.className = "img-status"; return; }
     if (res.error) { st.textContent = res.error; st.className = "img-status bad"; return; }
     st.textContent = `تمام: ${res.label} — ${res.url}`;
     st.className = "img-status ok";
@@ -2214,9 +2215,11 @@ on("#edit-save", "click", async () => {
     if (musicInput) {
       const res = parseMusicLink(musicInput.value);
       if (res.error) {
-        err.textContent = res.error;
+        // One message, next to the field it belongs to. Saying it twice, once
+        // inline and once at the bottom, reads like two different problems.
         const st = $("#edit-music-status");
         if (st) { st.textContent = res.error; st.className = "img-status bad"; }
+        if (st && st.scrollIntoView) st.scrollIntoView({ block: "center" });
         return;
       }
       fields.music = res.empty ? null : { url: res.url, host: res.host, label: res.label, embed: res.embed };
@@ -2767,7 +2770,10 @@ on("#delete-confirm", "click", async () => {
   const uid = state.user.uid;
   const handle = ((state.users[uid] && state.users[uid].username) || "").trim();
   try {
-    await deleteAccountData(uid, handle);
+    const res = await deleteAccountData(uid, handle);
+    if (!res || !res.cleared) {
+      throw new Error("بروفايلك لسه موجود في السيرفر، فممسحتش الدخول عشان متبقاش بره الحساب وجواك. جرّب تاني بعد لحظة.");
+    }
     await deleteAuthAccount();
     try { stopWatching(); } catch {}
     try { localStorage.clear(); } catch {}
