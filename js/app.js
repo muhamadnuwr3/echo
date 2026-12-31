@@ -2,10 +2,11 @@ import {
   watchAuth, signUp, signIn, signOutUser, setAuthName,
   watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
   watchSummary, lockSummary, saveSummary, releaseLock,
-  watchUser, watchUsers, updateProfileFields, claimUsername, watchMedia, saveMedia,
+  watchUser, watchUsers, updateProfileFields, claimUsername,
   watchFollowing, watchFollowers, setFollow, watchUserPosts
 } from "./api.js";
 import { generateSummary, aiEnabled } from "./ai.js";
+import * as storage from "./storage.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const el = (tag, cls, text) => {
@@ -61,7 +62,7 @@ function avatarFor(authorId, authorName, cls) {
   let h = 0;
   for (const ch of (authorId || name)) h = (h * 31 + ch.charCodeAt(0)) % 9973;
   const a = el("div", cls || "av", initials);
-  const thumb = known.avatarThumb;
+  const thumb = storage.thumbOf(known);
   if (thumb) {
     a.textContent = "";
     a.style.backgroundImage = `url("${thumb}")`;
@@ -611,47 +612,37 @@ async function runGeneration() {
 }
 
 
-/* -------------------------------- images -------------------------------- */
-function loadImg(src) {
-  return new Promise((res, rej) => {
-    const i = new Image();
-    i.onload = () => res(i);
-    i.onerror = rej;
-    i.src = src;
-  });
-}
-
-// Draw cover-fit onto a canvas, then step the JPEG quality down until it fits the
-// byte budget. Firestore caps a document at 1MB and there is no paid storage, so
-// these numbers are the whole budget.
-async function drawToDataUrl(img, w, h, targetBytes) {
-  const c = document.createElement("canvas");
-  c.width = w; c.height = h;
-  const ctx = c.getContext("2d");
-  const scale = Math.max(w / img.width, h / img.height);
-  const dw = img.width * scale, dh = img.height * scale;
-  ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-  let q = 0.82;
-  let data = c.toDataURL("image/jpeg", q);
-  while (data.length * 0.75 > targetBytes && q > 0.32) {
-    q -= 0.08;
-    data = c.toDataURL("image/jpeg", q);
-  }
-  return { data, bytes: Math.round(data.length * 0.75), quality: q };
-}
-
-async function shrinkFile(file, w, h, target) {
-  return drawToDataUrl(await loadImg(URL.createObjectURL(file)), w, h, target);
-}
-
-async function shrinkDataUrl(src, w, h, target) {
-  return (await drawToDataUrl(await loadImg(src), w, h, target)).data;
-}
-
 /* -------------------------------- profile -------------------------------- */
 function stopProfileWatch() {
   state.punsubs.forEach((u) => { try { u(); } catch {} });
   state.punsubs = [];
+  if (state._photoUnsub) { state._photoUnsub(); state._photoUnsub = null; }
+  if (state._coverUnsub) { state._coverUnsub(); state._coverUnsub = null; }
+  state._photoKey = null; state._coverKey = null;
+}
+
+// Subscribe to the big images only when the descriptor actually changes. The
+// feed and comments never touch these; they read the inline thumbnail.
+function ensureProfileMedia(u) {
+  const photoKey = u?.photo?.path || u?.photo?.inline || "";
+  const coverKey = u?.cover?.path || u?.cover?.inline || "";
+  if (state._photoKey !== photoKey) {
+    state._photoKey = photoKey;
+    if (state._photoUnsub) state._photoUnsub();
+    state._photoUnsub = storage.watch(u?.photo, (d) => {
+      state.profilePhoto = d;
+      const av = $("#profile-avatar");
+      if (d) { av.textContent = ""; av.style.backgroundImage = `url("${d}")`; }
+    });
+  }
+  if (state._coverKey !== coverKey) {
+    state._coverKey = coverKey;
+    if (state._coverUnsub) state._coverUnsub();
+    state._coverUnsub = storage.watch(u?.cover, (d) => {
+      state.profileCover = d;
+      $("#profile-cover").style.backgroundImage = d ? `url("${d}")` : "";
+    });
+  }
 }
 
 function openProfile(uid) {
@@ -664,8 +655,8 @@ function openProfile(uid) {
   show("profile");
   renderProfile();
   state.punsubs.push(watchUser(uid, (u) => { state.profileUser = u; renderProfile(); }));
-  state.punsubs.push(watchMedia(uid, "photo", (d) => { state.profilePhoto = d; renderProfile(); }));
-  state.punsubs.push(watchMedia(uid, "cover", (d) => { state.profileCover = d; renderProfile(); }));
+  state._photoKey = null; state._coverKey = null;
+  state._photoUnsub = null; state._coverUnsub = null;
   state.punsubs.push(watchUserPosts(uid, (rows) => { state.profilePosts = rows; renderProfile(); }));
   state.punsubs.push(watchFollowers(uid, (ids) => { state.followers = ids.length; renderProfile(); }));
   state.punsubs.push(watchFollowing(uid, (ids) => { state.following = ids.length; renderProfile(); }));
@@ -699,12 +690,13 @@ function renderProfile() {
   $("#profile-bio").textContent = u.bio || "";
 
   const av = $("#profile-avatar");
-  const pic = state.profilePhoto || u.avatarThumb;
+  const pic = state.profilePhoto || storage.thumbOf(u);
   if (pic) { av.textContent = ""; av.style.backgroundImage = `url("${pic}")`; }
   else {
     av.textContent = (u.displayName || "؟").trim()[0] || "؟";
     av.style.backgroundImage = "none";
   }
+  ensureProfileMedia(u);
   const cov = $("#profile-cover");
   cov.style.backgroundImage = state.profileCover ? `url("${state.profileCover}")` : "";
 
@@ -762,7 +754,7 @@ function openEdit() {
   const st = $("#edit-img-status");
   st.textContent = ""; st.className = "img-status";
   const av = $("#edit-avatar");
-  const pic = state.profilePhoto || u.avatarThumb;
+  const pic = state.profilePhoto || storage.thumbOf(u);
   if (pic) { av.textContent = ""; av.style.backgroundImage = `url("${pic}")`; }
   else { av.textContent = (u.displayName || "؟")[0]; av.style.backgroundImage = "none"; }
   $("#edit-error").textContent = "";
@@ -777,24 +769,22 @@ async function handlePick(input, kind) {
   st.className = "img-status";
   st.textContent = "بنجهّز الصورة…";
   try {
-    const spec = kind === "photo"
-      ? { w: 320, h: 320, target: 90000 }
-      : { w: 1080, h: 360, target: 260000 };
-    const res = await shrinkFile(file, spec.w, spec.h, spec.target);
-    if (res.bytes > spec.target) {
+    const res = await storage.preview(file, kind);
+    const limit = storage.LIMITS[kind];
+    if (!res.dataUrl || res.bytes > limit.maxBytes) {
       st.className = "img-status bad";
-      st.textContent = `الصورة كبيرة أوي حتى بعد الضغط (${Math.round(res.bytes / 1024)} كيلوبايت). جرّب صورة أبسط.`;
+      st.textContent = `الصورة كبيرة أوي حتى بعد الضغط (${Math.round(res.bytes / 1024)} كيلوبايت) والحد ${limit.label}. جرّب صورة أبسط.`;
       return;
     }
     if (kind === "photo") {
-      state.editPhoto = res.data;
+      state.editPhoto = file;
       const av = $("#edit-avatar");
-      av.textContent = ""; av.style.backgroundImage = `url("${res.data}")`;
+      av.textContent = ""; av.style.backgroundImage = `url("${res.dataUrl}")`;
     } else {
-      state.editCover = res.data;
+      state.editCover = file;
     }
     st.className = "img-status ok";
-    st.textContent = `${kind === "photo" ? "صورة البروفايل" : "صورة الغلاف"} جاهزة: ${Math.round(res.bytes / 1024)} كيلوبايت بعد الضغط.`;
+    st.textContent = `${kind === "photo" ? "صورة البروفايل" : "صورة الغلاف"}: ${res.width}×${res.height} · ${Math.round(res.bytes / 1024)} كيلوبايت · جودة ${Math.round(res.quality * 100)}٪ من الحد ${limit.label}.`;
   } catch {
     st.className = "img-status bad";
     st.textContent = "مش عارف أقرا الصورة دي.";
@@ -830,11 +820,10 @@ $("#edit-save").addEventListener("click", async () => {
     }
     const fields = { displayName: name, bio };
     if (state.editPhoto) {
-      await saveMedia(uid, "photo", state.editPhoto);
-      fields.avatarThumb = await shrinkDataUrl(state.editPhoto, 96, 96, 9000);
-      fields.hasPhoto = true;
+      fields.photo = await storage.put(uid, "photo", state.editPhoto);
+      fields.thumb = await storage.put(uid, "thumb", state.editPhoto);
     }
-    if (state.editCover) await saveMedia(uid, "cover", state.editCover);
+    if (state.editCover) fields.cover = await storage.put(uid, "cover", state.editCover);
     await updateProfileFields(uid, fields);
     await setAuthName(name);
     $("#edit-modal").hidden = true;
