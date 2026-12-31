@@ -286,6 +286,9 @@
     background:radial-gradient(120% 90% at 50% 0%,#1a0f2b 0%,var(--bg) 60%);
     transition:opacity .28s ease,visibility .28s ease}
   #splash.gone{opacity:0;visibility:hidden;pointer-events:none}
+  /* even with no script at all, the cover lifts itself: it must never be a gate */
+  #splash{animation:splashOut .35s ease 1s forwards}
+  @keyframes splashOut{to{opacity:0;visibility:hidden;pointer-events:none}}
   .splash-mark{width:96px;height:96px;border-radius:28px;background:var(--grad);
     display:grid;place-items:center;box-shadow:0 18px 50px rgba(168,85,247,.35);
     animation:markIn .55s cubic-bezier(.2,.8,.25,1) both}
@@ -299,7 +302,7 @@
   /* a still frame is the fallback, never a slower load */
   @media (prefers-reduced-motion:reduce){
     .splash-mark,.splash-mark span,.splash-ring{animation:none}
-    #splash{transition:none}
+    #splash{transition:none;animation-duration:.01s;animation-delay:.35s}
   }
   .btn{background:var(--grad);color:var(--accent-ink);box-shadow:var(--shadow-1)}
   .btn.ghost{background:var(--surface-2);color:var(--ink)}
