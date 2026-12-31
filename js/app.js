@@ -21,6 +21,7 @@ import {
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion, translateText } from "./ai.js";
 import * as storage from "./storage.js";
+import { initSound, setSoundEnabled, playChime } from "./sound.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 // Every element is wired through here. A missing element is skipped instead of
@@ -77,6 +78,7 @@ const state = {
   profilePhoto: null, profileCover: null, followers: 0, following: 0,
   editPhoto: null, editCover: null, punsubs: [],
   notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
+  soundOn: true, seenNotifs: new Set(), notifBase: false, lastUnreadMsgs: null,
   searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
   communities: [], communityId: null, community: null, communityPosts: [], communityMembers: [],
   communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed",
@@ -380,7 +382,7 @@ function renderCommunity() {
         if (isMember) await leaveCommunity(c.id);
         else await joinCommunity(c.id);
       } catch (ex) {
-        alert(ex?.message || "مش عارف أكمّل");
+        toast(ex?.message || "مش عارف أكمّل");
       } finally { b.disabled = false; }
     });
     actions.append(b);
@@ -401,7 +403,7 @@ function renderCommunity() {
         state.communityId = null; state.community = null;
         openCommunities();
       } catch (ex) {
-        alert(ex?.message || "مش عارف أحذف");
+        toast(ex?.message || "مش عارف أحذف");
       } finally { d.disabled = false; }
     });
     actions.append(d);
@@ -428,7 +430,7 @@ function renderCommunity() {
       save.addEventListener("click", async () => {
         save.disabled = true;
         try { await saveCommunityMeta(c.id, { rules: ta.value }); state.rulesEdit = false; renderCommunity(); }
-        catch (ex) { alert(ex?.message || "مش عارف أحفظ"); }
+        catch (ex) { toast(ex?.message || "مش عارف أحفظ"); }
         finally { save.disabled = false; }
       });
       rulesBox.append(ta, save);
@@ -468,7 +470,7 @@ function renderCommunity() {
         t.addEventListener("click", async () => {
           t.disabled = true;
           try { await setMemberRole(c.id, m.id, r === "mod" ? "member" : "mod"); }
-          catch (ex) { alert(ex?.message || "مش عارف أغيّر الدور"); }
+          catch (ex) { toast(ex?.message || "مش عارف أغيّر الدور"); }
           finally { t.disabled = false; }
         });
         chip.append(t);
@@ -481,7 +483,7 @@ function renderCommunity() {
           if (!confirm("تشيل " + (m.displayName || "العضو") + " من المجتمع؟")) return;
           x.disabled = true;
           try { await removeMember(c.id, m.id); }
-          catch (ex) { alert(ex?.message || "مش عارف أشيله"); }
+          catch (ex) { toast(ex?.message || "مش عارف أشيله"); }
           finally { x.disabled = false; }
         });
         chip.append(x);
@@ -521,7 +523,7 @@ function renderCommunity() {
           e.stopPropagation();
           pin.disabled = true;
           try { await saveCommunityMeta(c.id, { pinnedPostId: d.id === c.pinnedPostId ? null : d.id }); }
-          catch (ex) { alert(ex?.message || "مش عارف أثبّت"); }
+          catch (ex) { toast(ex?.message || "مش عارف أثبّت"); }
           finally { pin.disabled = false; }
         });
         meta2.append(pin);
@@ -595,12 +597,30 @@ function otherName(uid) {
   return (u && u.displayName) || "مستخدم";
 }
 
+// The private-message watcher runs for the whole signed-in session, not only
+// while the messages screen is open: a message that arrives while someone is
+// reading a discussion is exactly the one worth a chime.
+function startDmWatcher() {
+  if (!state.user) return;
+  state.unsubs.push(watchChats(state.user.uid, (rows) => {
+    const total = rows.reduce((n, c) => n + ((c.unread && c.unread[state.user?.uid]) || 0), 0);
+    // A message that arrives while the page is open is worth one sound; the
+    // same message still unread after a reload is not, which is why the count
+    // is compared rather than the presence of unread chats.
+    if (state.lastUnreadMsgs !== null && total > state.lastUnreadMsgs
+        && document.visibilityState === "visible") playChime();
+    state.lastUnreadMsgs = total;
+    state.dms = rows;
+    if (state.screen === "dms") renderDms();
+  }));
+}
+
 function openDms() {
   stopDmWatching();
   show("dms");
   renderDms();
   if (!state.user) return;
-  state.dmUnsubs.push(watchChats(state.user.uid, (rows) => { state.dms = rows; renderDms(); }));
+  startDmWatcher();
   if (!state.blockedUnsub) {
     state.blockedUnsub = watchBlocked(state.user.uid, (set) => { state.blocked = set; });
   }
@@ -636,6 +656,7 @@ function renderDms() {
 
 function openChat(otherUid) {
   if (!state.user || !otherUid) return;
+  chatNotice("");
   stopChatWatching();
   state.chatOther = otherUid;
   state.messages = [];
@@ -674,7 +695,7 @@ function renderChat() {
       del.type = "button";
       del.addEventListener("click", async () => {
         try { await deleteMessageForMe(state.chatId, m.id, state.user.uid); }
-        catch (ex) { alert(ex?.message || "مش عارف أمسح"); }
+        catch (ex) { toast(ex?.message || "مش عارف أمسح"); }
       });
       b.append(del);
       box.append(b);
@@ -691,6 +712,7 @@ function renderChat() {
 }
 
 function openDmPicker() {
+  chatNotice("");
   $("#dm-search").value = "";
   renderDmPeople("");
   $("#dm-new-modal").hidden = false;
@@ -745,7 +767,7 @@ on("#msg-image", "change", async (e) => {
   try {
     const res = await storage.preview(file, "chat");
     if (!res.dataUrl || res.bytes > storage.LIMITS.chat.maxBytes) {
-      alert(`الصورة كبيرة أوي. الحد ${storage.LIMITS.chat.label}.`);
+      toast(`الصورة كبيرة أوي. الحد ${storage.LIMITS.chat.label}.`);
       return;
     }
     const img = document.createElement("img");
@@ -753,7 +775,7 @@ on("#msg-image", "change", async (e) => {
     box.append(img); box.hidden = false;
     state.msgImage = file;
   } catch {
-    alert("مش عارف أقرا الصورة دي.");
+    toast("مش عارف أقرا الصورة دي.");
   }
 });
 
@@ -775,11 +797,17 @@ on("#msg-form", "submit", async (e) => {
       [state.user.uid]: state.user.displayName || "مستخدم",
       [state.chatOther]: otherName(state.chatOther)
     }, image);
+    chatNotice("");
   } catch (ex) {
     input.value = text;
-    alert(ex?.message === "Missing or insufficient permissions."
-      ? "مش عارف أبعت: فيه حظر بينك وبين الشخص ده."
-      : (ex?.message || "مش عارف أبعت"));
+    // "Missing or insufficient permissions" is what the server says for a
+    // blocked pair, and it is also what it says when something else is wrong.
+    // Either way the person is told only that this message did not go through
+    // to this person: the app never says who blocked whom.
+    const denied = ex?.code === "permission-denied" || ex?.message === "Missing or insufficient permissions.";
+    chatNotice(denied
+      ? `مش قادر تبعت لـ${otherName(state.chatOther)} دلوقتي، والرسالة مامشيتش.`
+      : `الرسالة مامشيتش. ${ex?.message && !/permission/i.test(ex.message) ? ex.message : "جرّب تاني بعد شوية."}`);
   } finally {
     $("#msg-submit").disabled = state.blocked.has(state.chatOther);
   }
@@ -795,7 +823,7 @@ on("#chat-block", "click", async () => {
     if (blocked) state.blocked.delete(target); else state.blocked.add(target);
     renderChat();
   } catch (ex) {
-    alert(ex?.message || "مش عارف أغيّر الحظر");
+    toast(ex?.message || "مش عارف أغيّر الحظر");
   }
 });
 
@@ -823,7 +851,7 @@ on("#report-send", "click", async () => {
   try {
     await fileReport({ ...state.reportTarget, reason });
     $("#report-modal").hidden = true;
-    alert("وصلنا الإبلاغ. شكراً.");
+    toast("وصلنا الإبلاغ. شكراً.");
   } catch (ex) {
     err.textContent = ex?.message || "مش عارف أبعت الإبلاغ";
   } finally { btn.disabled = false; }
@@ -914,7 +942,7 @@ function renderModeration() {
       b.addEventListener("click", async () => {
         b.disabled = true;
         try { await fn(); await resolveReport(r.id, "closed"); }
-        catch (ex) { alert(ex?.message || "مش عارف أنفّذ"); }
+        catch (ex) { toast(ex?.message || "مش عارف أنفّذ"); }
         finally { b.disabled = false; }
       });
       return b;
@@ -1013,6 +1041,33 @@ on("#ask-form", "submit", async (e) => {
     renderAsk();
   }
 });
+
+// Every failure the person can cause lands in the page, never in a browser
+// dialog: a dialog shows the site's URL, cannot be styled, and in the Android
+// app it is a system box with a stray quote in it.
+let toastTimer = null;
+function toast(message, ms = 5000) {
+  const box = $("#app-toast");
+  const text = String(message || "").trim();
+  if (!box || !text) return;
+  box.textContent = text;
+  box.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { box.hidden = true; }, ms);
+}
+
+// A message that could not be sent is said inside the conversation, where the
+// person is looking, and it stays until the next attempt.
+function chatNotice(message) {
+  // Its own element, not the block note: the block note is rewritten every time
+  // the conversation re-renders, which would wipe a failure the person is
+  // still reading.
+  const note = $("#chat-error");
+  const text = String(message || "").trim();
+  if (!note) { toast(text); return; }
+  note.textContent = text;
+  note.hidden = !text;
+}
 
 function show(screen) {
   // A song on someone's picture stops the moment you leave the page: the player
@@ -1224,14 +1279,14 @@ on("#new-form", "submit", async (e) => {
   const videoRaw = ($("#new-video") ? $("#new-video").value : "").trim();
   const videoId = youtubeId(videoRaw);
   if (videoRaw && !videoId) {
-    alert("اللينك ده مش لينك يوتيوب. حط لينك يوتيوب أو سيب الخانة فاضية.");
+    toast("اللينك ده مش لينك يوتيوب. حط لينك يوتيوب أو سيب الخانة فاضية.");
     return;
   }
   const poll = state.pollMode
     ? [1, 2, 3, 4].map((i) => $("#poll-o" + i).value.trim()).filter(Boolean)
     : null;
   if (state.pollMode && poll.length < 2) {
-    alert("الاستطلاع محتاج اختيارين على الأقل.");
+    toast("الاستطلاع محتاج اختيارين على الأقل.");
     return;
   }
   $("#new-submit").disabled = true;
@@ -1245,7 +1300,7 @@ on("#new-form", "submit", async (e) => {
     $("#new-modal").hidden = true;
     openPost(id);
   } catch (ex) {
-    alert(ex?.message || "مش عارف أنشر النقاش");
+    toast(ex?.message || "مش عارف أنشر النقاش");
   } finally {
     $("#new-submit").disabled = false;
   }
@@ -1382,7 +1437,7 @@ function renderOwnerBar() {
       await deletePost(p.id);
       show("feed");
     } catch (ex) {
-      alert(ex?.message || "الحذف فشل");
+      toast(ex?.message || "الحذف فشل");
     } finally { del.disabled = false; }
   });
   box.append(edit, del);
@@ -1663,7 +1718,7 @@ function renderComments() {
           const kids = state.comments.filter((x) => x.parentId === c.id);
           for (const k of kids) await deleteComment(state.postId, k.id);
           await deleteComment(state.postId, c.id);
-        } catch (ex) { alert(ex?.message || "الحذف فشل"); }
+        } catch (ex) { toast(ex?.message || "الحذف فشل"); }
         finally { db.disabled = false; }
       });
       mini.append(eb, db);
@@ -1701,7 +1756,7 @@ function startCommentEdit(wrap, c) {
     if (!v) return;
     save.disabled = true;
     try { await editComment(state.postId, c.id, v); }
-    catch (ex) { alert(ex?.message || "التعديل فشل"); }
+    catch (ex) { toast(ex?.message || "التعديل فشل"); }
     finally { save.disabled = false; }
   });
 }
@@ -1764,7 +1819,7 @@ on("#comment-form", "submit", async (e) => {
     $("#reply-chip").hidden = true;
     scheduleRefresh(6000);
   } catch (ex) {
-    alert(ex?.message || "التعليق مبعتش");
+    toast(ex?.message || "التعليق مبعتش");
   } finally {
     btn.disabled = false;
   }
@@ -2084,7 +2139,7 @@ function renderProfile() {
           });
         }
       }
-      catch (ex) { console.error(ex); alert(ex?.message || "مش عارف"); }
+      catch (ex) { console.error(ex); toast(ex?.message || "مش عارف"); }
       finally { action.disabled = false; }
     };
   }
@@ -2300,6 +2355,14 @@ function watchMyNotifications() {
   if (state.notifUnsub) { state.notifUnsub(); state.notifUnsub = null; }
   if (!state.user) { state.notifications = []; state.unread = 0; renderBell(); return; }
   state.notifUnsub = watchNotifications(state.user.uid, (rows) => {
+    // One sound per arrival, not one per row: a batch of three that landed
+    // together is still one thing to notice.
+    const fresh = state.notifBase
+      ? rows.filter((r) => !r.read && !state.seenNotifs.has(r.id))
+      : [];
+    rows.forEach((r) => state.seenNotifs.add(r.id));
+    state.notifBase = true;
+    if (fresh.length && document.visibilityState === "visible") playChime();
     state.notifications = rows;
     state.unread = rows.filter((r) => !r.read).length;
     renderBell();
@@ -2345,9 +2408,26 @@ function hideSplash() {
 requestAnimationFrame(() => requestAnimationFrame(hideSplash));
 setTimeout(hideSplash, 700);
 
+// The chime waits for the first interaction, and a page that was in the
+// background does not replay what it missed when it comes back: the watchers
+// have already recorded those, so returning is silent.
+initSound();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  state.notifBase = true;
+  if (state.user) {
+    state.lastUnreadMsgs = state.dms.reduce((n, c) => n + ((c.unread && c.unread[state.user?.uid]) || 0), 0);
+  }
+});
+
 watchAuth((user) => {
   state.user = user;
   state.signedOut = !user;
+  // A different person starts with a clean slate: their first snapshot is the
+  // baseline, not a pile of new notifications to chime about.
+  state.seenNotifs = new Set();
+  state.notifBase = false;
+  state.lastUnreadMsgs = null;
   stopWatching();
   if (!user) $("#auth-form").reset();
   show("feed");
@@ -2357,6 +2437,7 @@ watchAuth((user) => {
     renderFeed();
   }));
   watchMyNotifications();
+  startDmWatcher();
   renderBell();
   state.unsubs.push(watchCommunities((rows) => { state.communities = rows; if (state.screen === "communities") renderCommunities(); }));
   state.unsubs.push(watchStories((rows) => { state.stories = rows; renderStories(); }));
@@ -2428,7 +2509,7 @@ function bookmarkButton(post) {
       b.setAttribute("aria-label", next ? "شيل النقاش من المحفوظات" : "احفظ النقاش في المحفوظات");
       if (state.screen === "saved") openSaved();
     } catch (ex) {
-      alert(ex?.message || "مش عارف أحفظ دلوقتي");
+      toast(ex?.message || "مش عارف أحفظ دلوقتي");
     } finally { b.disabled = false; }
   });
   return b;
@@ -2458,7 +2539,7 @@ function pollView(post) {
       if (state.signedOut) { show("auth"); return; }
       if (state.suspended) return;
       row.disabled = true;
-      try { await castVote(post.id, i); } catch (ex) { alert(ex?.message || "الصوت مامشيش"); }
+      try { await castVote(post.id, i); } catch (ex) { toast(ex?.message || "الصوت مامشيش"); }
       finally { row.disabled = false; }
     });
     box.append(row);
@@ -2624,6 +2705,8 @@ function applyPrefs() {
   document.documentElement.style.setProperty("--ui-scale", String(scale));
   document.body.style.zoom = String(scale);
   document.body.classList.toggle("no-motion", p.motion === false);
+  state.soundOn = p.sound !== false;
+  setSoundEnabled(state.soundOn);
   if (p.dialect === "fusha" || p.dialect === "egyptian") state.tab = p.dialect;
   if (p.dialect && state.summary) renderSummary();
 }
@@ -2689,6 +2772,15 @@ function renderSettings() {
   nsel.value = p.notifications === false ? "0" : "1";
   nsel.addEventListener("change", () => save({ notifications: nsel.value === "1" }));
   row("التنبيهات", "لما حد يعلّق أو يعمل لايك أو يتابعك.", nsel);
+
+  const ssel = el("select");
+  ssel.setAttribute("aria-label", "صوت التنبيه");
+  [["1", "مفتوح"], ["0", "مقفول"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; ssel.append(o);
+  });
+  ssel.value = p.sound === false ? "0" : "1";
+  ssel.addEventListener("change", () => save({ sound: ssel.value === "1" }));
+  row("صوت التنبيه", "نغمة قصيرة لما يوصل تنبيه والموقع مفتوح.", ssel);
 
   const nameRow = el("div", "set-row");
   const nl = el("div", null);
@@ -2813,7 +2905,7 @@ async function runAccountDeletion() {
     const m = $("#delete-modal"); if (m) m.hidden = true;
     state.deleting = false;
     show("feed");
-    alert("حسابك اتمسح. نقاشاتك وتعليقاتك لسه موجودة، من غير اسمك.");
+    toast("حسابك اتمسح. نقاشاتك وتعليقاتك لسه موجودة، من غير اسمك.");
     return;
   } catch (ex) {
     const code = (ex && ex.code) || "";
@@ -2916,7 +3008,7 @@ async function downloadBackup() {
     if (box) box.textContent =
       `النسخة اتاخدت: ${data.counts.posts} نقاش · ${data.counts.comments} تعليق · ${data.counts.users} حساب · ${data.counts.communities} مجتمع.`;
   } catch (ex) {
-    alert(ex?.message || "مش عارف أجهّز النسخة");
+    toast(ex?.message || "مش عارف أجهّز النسخة");
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = "نسخة احتياطية"; }
   }
@@ -3012,7 +3104,7 @@ on("#story-save", "click", async () => {
     $("#story-modal").hidden = true;
     $("#story-text").value = "";
   } catch (ex) {
-    alert(ex?.message || "مش عارف أنشر القصة");
+    toast(ex?.message || "مش عارف أنشر القصة");
   } finally { btn.disabled = false; }
 });
 
@@ -3076,7 +3168,7 @@ function renderRoom() {
     t.addEventListener("click", async () => {
       t.disabled = true;
       try { await setRoomClosed(r.id, !r.closed); }
-      catch (ex) { alert(ex?.message || "مش عارف أغيّر حالة الغرفة"); }
+      catch (ex) { toast(ex?.message || "مش عارف أغيّر حالة الغرفة"); }
       finally { t.disabled = false; }
     });
     meta.append(t);
@@ -3120,7 +3212,7 @@ on("#room-save", "click", async () => {
     $("#room-name-in").value = ""; $("#room-topic-in").value = "";
     openRoom(id);
   } catch (ex) {
-    alert(ex?.message || "مش عارف أفتح الغرفة");
+    toast(ex?.message || "مش عارف أفتح الغرفة");
   } finally { btn.disabled = false; }
 });
 on("#room-form", "submit", async (e) => {
@@ -3130,7 +3222,7 @@ on("#room-form", "submit", async (e) => {
   if (!text || !state.roomId) return;
   input.value = "";
   try { await sendRoomMessage(state.roomId, text); }
-  catch (ex) { alert(ex?.message || "الرسالة مامشيت"); }
+  catch (ex) { toast(ex?.message || "الرسالة مامشيت"); }
 });
 
 /* ======================= what people cited, unverified ================== */
@@ -3465,6 +3557,6 @@ on("#sessions-out-all", "click", async () => {
     state.sessionId = null;
     await signOutUser();
   } catch (ex) {
-    alert(ex?.message || "مش عارف أخرج من الأجهزة");
+    toast(ex?.message || "مش عارف أخرج من الأجهزة");
   } finally { btn.disabled = false; }
 });

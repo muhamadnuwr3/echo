@@ -201,7 +201,13 @@ export async function sendMessage(cid, otherUid, text, names, image) {
   // The chat document is created by the first message, so an empty conversation
   // never exists and costs nothing.
   batch.set(chatRef, {
-    members: [u.uid, otherUid],
+    // Sorted, exactly like the chat id. The first message creates this document
+    // and every later message updates it, and the rules refuse an update that
+    // changes who is in the chat. Writing the two ids in whatever order the
+    // sender happened to be in meant the other person's first reply looked like
+    // a change of members and was refused, which the app then reported as a
+    // block. Sorting here keeps the array identical for both sides.
+    members: [u.uid, otherUid].sort(),
     names: names || {},
     lastText: clean ? clean.slice(0, 120) : "📷 صورة",
     lastAt: serverTimestamp(),
