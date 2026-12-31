@@ -7,6 +7,7 @@
 // page is acceptable; it is off unless config.js carries a key.
 // ---------------------------------------------------------------------------
 import { gemini } from "./config.js";
+import { auth } from "./api.js";
 
 const hasEndpoint = Boolean(gemini.endpoint && gemini.endpoint.indexOf("https://") === 0);
 const hasKey = Boolean(gemini.apiKey && gemini.apiKey.length > 10);
@@ -52,17 +53,32 @@ function buildPrompt({ title, body, comments }) {
 }
 
 /* ------------------------------ transports ------------------------------ */
-async function callEndpoint(prompt) {
+// The endpoint spends real quota, so every call carries the Firebase ID token
+// of the person signed in. The script verifies it with Google before spending
+// anything: the shared token in the page is not enough on its own.
+async function idToken() {
+  const u = auth.currentUser;
+  if (!u) return null;
+  try { return await u.getIdToken(); } catch { return null; }
+}
+
+async function callEndpoint(prompt, mode) {
   // text/plain keeps this a "simple request" so the browser sends no preflight,
   // which Apps Script cannot answer.
+  const fresh = await idToken();
+  if (!fresh) throw new Error("سجّل دخولك الأول عشان تستخدم الذكاء الاصطناعي");
   const res = await fetch(gemini.endpoint, {
     method: "POST",
     headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify({ token: gemini.token, prompt })
+    body: JSON.stringify({ token: gemini.token, idToken: fresh, prompt, mode: mode || "summary" })
   });
   if (!res.ok) throw new Error(`الخدمة ردت ${res.status}`);
   const data = await res.json();
-  if (data.error) throw new Error(data.error);
+  if (data.error) {
+    if (data.error === "unauthorized") throw new Error("الخدمة رفضت الطلب: سجّل دخولك تاني وجرّب.");
+    throw new Error(data.error);
+  }
+  if (mode === "ask") return data.answer || null;
   if (!data.summary) throw new Error("الخدمة رجعت رد فاضي");
   return data.summary;
 }
@@ -190,6 +206,58 @@ function normalize(parsed, comments) {
 
 export async function generateSummary({ title, body, comments }) {
   const prompt = buildPrompt({ title, body, comments });
-  const parsed = hasEndpoint ? await callEndpoint(prompt) : await callDirect(prompt);
+  const parsed = hasEndpoint ? await callEndpoint(prompt, "summary") : await callDirect(prompt);
   return normalize(parsed, comments);
 }
+
+/* --------------------------- ask about this discussion --------------------------- */
+//
+// One question, one call. The answer may only come from this discussion's own
+// comments, and it must name them. If the discussion does not answer the
+// question, the honest answer is «مفيش حاجة في النقاش ده بتجاوب على السؤال», and
+// an answer with no usable citation is treated as no answer rather than shown.
+
+const NOT_FOUND = "مفيش حاجة في النقاش ده بتجاوب على السؤال.";
+
+function buildAskPrompt({ title, body, comments, question }) {
+  const payload = comments.map((c) => ({
+    id: c.id,
+    author: c.authorName || "مستخدم",
+    text: c.body,
+    reply_to: c.parentId || null
+  }));
+  return [
+    "الموضوع: " + (title || ""),
+    body ? "نص الموضوع: " + body : "",
+    "",
+    "التعليقات (JSON):",
+    JSON.stringify(payload),
+    "",
+    "السؤال: " + question,
+    "",
+    "رجّع JSON بالشكل ده بالظبط:",
+    '{"found": true, "text": "الجواب بالعامية المصرية في جملة أو تلاتة", "commentIds": ["id1","id2"]}',
+    "أو لو النقاش مش فيه الجواب:",
+    '{"found": false, "text": "مفيش حاجة في النقاش ده بتجاوب على السؤال.", "commentIds": []}'
+  ].filter(Boolean).join("\n");
+}
+
+export async function askDiscussion({ title, body, comments, question }) {
+  const prompt = buildAskPrompt({ title, body, comments, question });
+  const parsed = hasEndpoint ? await callEndpoint(prompt, "ask") : await callDirect(prompt);
+  return normalizeAsk(parsed, comments);
+}
+
+function normalizeAsk(parsed, comments) {
+  const known = new Set(comments.map((c) => c.id));
+  const ids = Array.isArray(parsed?.commentIds) ? parsed.commentIds.filter((id) => known.has(id)) : [];
+  const text = String(parsed?.text || "").trim();
+  if (!parsed || parsed.found === false) {
+    return { found: false, text: text || NOT_FOUND, commentIds: [] };
+  }
+  // A claim with nothing behind it is not an answer. Drop it rather than show it.
+  if (!ids.length) return { found: false, text: NOT_FOUND, commentIds: [] };
+  if (!text) return { found: false, text: NOT_FOUND, commentIds: [] };
+  return { found: true, text, commentIds: ids };
+}
+
