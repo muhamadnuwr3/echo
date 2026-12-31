@@ -1902,8 +1902,14 @@ watchAuth((user) => {
     if (state.screen === "profile") renderProfile();
   }));
   // Moderation is a property of who is signed in, decided once per session.
+  // This callback also runs on sign-out, where there is no user at all, so
+  // everything below is guarded rather than assuming one.
   checkOwner();
-  if (state.suspUnsub) { try { state.suspUnsub(); } catch {} }
-  state.suspUnsub = watchSuspended(state.user.uid, (s) => { state.suspended = s; renderSuspension(); });
+  if (state.suspUnsub) { try { state.suspUnsub(); } catch {} state.suspUnsub = null; }
+  if (state.user) {
+    state.suspUnsub = watchSuspended(state.user.uid, (s) => { state.suspended = s; renderSuspension(); });
+  } else {
+    state.suspended = null;
+  }
   renderSuspension();
 });
