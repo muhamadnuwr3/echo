@@ -12,7 +12,8 @@ import {
   chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
-  setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod,
+  setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
+  watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
   watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion } from "./ai.js";
@@ -82,6 +83,7 @@ const state = {
   modFilter: "all", modDays: 0, modlog: [], modlogUnsub: null, rulesEdit: false,
   askAnswer: null, askBusy: false, askError: "",
   bookmarks: new Set(), savedPosts: [], votes: [], voteUnsub: null,
+  stories: [], rooms: [], roomId: null, room: null, roomMessages: [], roomUnsubs: [],
   prefs: {}, savedBack: "feed"
 };
 
@@ -1010,7 +1012,7 @@ on("#ask-form", "submit", async (e) => {
 function show(screen) {
   state.screen = screen;
   ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation",
-   "explore", "saved", "settings"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+   "explore", "saved", "settings", "rooms", "room"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -1187,6 +1189,12 @@ on("#new-form", "submit", async (e) => {
   const title = $("#new-title").value.trim();
   const body = $("#new-body").value.trim();
   if (!title) return;
+  const videoRaw = ($("#new-video") ? $("#new-video").value : "").trim();
+  const videoId = youtubeId(videoRaw);
+  if (videoRaw && !videoId) {
+    alert("اللينك ده مش لينك يوتيوب. حط لينك يوتيوب أو سيب الخانة فاضية.");
+    return;
+  }
   const poll = state.pollMode
     ? [1, 2, 3, 4].map((i) => $("#poll-o" + i).value.trim()).filter(Boolean)
     : null;
@@ -1198,7 +1206,8 @@ on("#new-form", "submit", async (e) => {
   try {
     const id = await createDiscussion({
       title, body, communityId: state.postCommunity,
-      kind: state.pollMode ? "poll" : "discussion", poll
+      kind: state.pollMode ? "poll" : "discussion", poll,
+      video: videoId ? { id: videoId, url: videoRaw } : null
     });
     $("#new-modal").hidden = true;
     openPost(id);
@@ -1293,6 +1302,8 @@ function renderStats() {
     tools.innerHTML = "";
     if (state.post && !state.signedOut) tools.append(bookmarkButton(state.post));
   }
+  renderVideo();
+  renderSources();
   if (state.post && state.post.kind === "poll") renderPoll();
   box.append(mk(ICON.chat, state.comments.length, "تعليق"));
   box.append(mk(ICON.people, participantCount(), "مشارك"));
@@ -1375,6 +1386,7 @@ function pointRow(item, kind, rank) {
   box.append(el("div", "pt-measure", measureLine(item)));
   row.append(box);
   row.append(srcButton(item.commentIds || []));
+  row.append(el("span", "unverified", "مش متحقق منه"));
   return row;
 }
 
@@ -1631,6 +1643,7 @@ function renderComments() {
     list.append(node(c, false));
     repliesOf(c.id).forEach((r) => list.append(node(r, true)));
   });
+  renderSources();
 }
 
 function startCommentEdit(wrap, c) {
@@ -2183,6 +2196,8 @@ watchAuth((user) => {
   watchMyNotifications();
   renderBell();
   state.unsubs.push(watchCommunities((rows) => { state.communities = rows; if (state.screen === "communities") renderCommunities(); }));
+  state.unsubs.push(watchStories((rows) => { state.stories = rows; renderStories(); }));
+  state.unsubs.push(watchRooms((rows) => { state.rooms = rows; if (state.screen === "rooms") renderRooms(); }));
   if (user) {
     state.unsubs.push(watchBookmarks(user.uid, (rows) => {
       state.bookmarks = new Set(rows.map((r) => r.id));
@@ -2200,7 +2215,7 @@ watchAuth((user) => {
   state.unsubs.push(watchUsers((map) => {
     state.users = map;
     renderFeed();
-    if (state.screen === "post") renderComments();
+    if (state.screen === "post") { renderComments(); renderSources(); }
     if (state.screen === "profile") renderProfile();
   }));
   // Moderation is a property of who is signed in, decided once per session.
@@ -2571,4 +2586,283 @@ async function suspendWithDuration(uid, reason) {
     await _suspendBase(uid, reason);
     await logMod("إيقاف", uid, reason).catch(() => {});
   }
+}
+
+/* ======================= stage H: the owner's backup ==================== */
+// One file the owner keeps. It is built in the browser from what the rules let
+// him read, so there is no server, no storage bill and nothing to configure.
+async function downloadBackup() {
+  const btn = $("#mod-backup");
+  if (btn) { btn.disabled = true; btn.textContent = "بنجهّز النسخة…"; }
+  try {
+    const data = await exportEverything();
+    const text = JSON.stringify(data, null, 1);
+    const blob = new Blob([text], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    a.href = url;
+    a.download = `wasla-backup-${stamp}.json`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    const box = $("#mod-counts");
+    if (box) box.textContent =
+      `النسخة اتاخدت: ${data.counts.posts} نقاش · ${data.counts.comments} تعليق · ${data.counts.users} حساب · ${data.counts.communities} مجتمع.`;
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أجهّز النسخة");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "نسخة احتياطية"; }
+  }
+}
+on("#mod-backup", "click", () => downloadBackup());
+
+/* ======================= a YouTube video in a discussion ================= */
+// The video is never hosted here: the discussion keeps YouTube's own player, so
+// there is no storage and no bandwidth to pay for. Anything that is not a
+// YouTube link is refused rather than embedded as a guess.
+function youtubeId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m = s.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|live\/))([A-Za-z0-9_-]{6,20})/);
+  if (m) return m[1];
+  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+  return "";
+}
+
+function renderVideo() {
+  const box = $("#video-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || !p.video || !p.video.id) { box.hidden = true; return; }
+  box.hidden = false;
+  const f = document.createElement("iframe");
+  f.src = "https://www.youtube-nocookie.com/embed/" + encodeURIComponent(p.video.id);
+  f.title = "فيديو يوتيوب في النقاش: " + (p.title || "");
+  f.setAttribute("allowfullscreen", "");
+  f.setAttribute("loading", "lazy");
+  f.setAttribute("allow", "accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture");
+  f.referrerPolicy = "strict-origin-when-cross-origin";
+  box.append(f);
+}
+
+/* ======================= stories: text, 24 hours ========================= */
+function renderStories() {
+  const strip = $("#stories-strip");
+  if (!strip) return;
+  strip.innerHTML = "";
+  const rows = state.stories || [];
+  if (!rows.length && state.signedOut) { strip.hidden = true; return; }
+  strip.hidden = false;
+  if (!state.signedOut) {
+    const add = el("button", "story");
+    add.type = "button";
+    add.setAttribute("aria-label", "انشر قصة جديدة");
+    const ring = el("div", "ring", "+");
+    ring.style.background = "var(--surface-2)";
+    ring.style.color = "var(--accent)";
+    add.append(ring, el("div", "who", "قصتك"));
+    add.addEventListener("click", () => { $("#story-modal").hidden = false; $("#story-text").focus(); });
+    strip.append(add);
+  }
+  rows.slice(0, 12).forEach((s) => {
+    const b = el("button", "story");
+    b.type = "button";
+    b.setAttribute("aria-label", "قصة " + (s.authorName || "مستخدم"));
+    const ring = el("div", "ring", (s.authorName || "؟").trim()[0] || "؟");
+    ring.style.background = s.color || "#7c3aed";
+    b.append(ring, el("div", "who", s.authorName || "مستخدم"));
+    b.addEventListener("click", () => openStory(s));
+    strip.append(b);
+  });
+}
+
+function openStory(s) {
+  const view = el("div", "story-view");
+  view.style.background = "rgba(6,4,12,.86)";
+  const card = el("div", "story-card");
+  card.style.background = s.color || "#7c3aed";
+  card.append(el("div", null, s.text || ""));
+  const meta = el("div", "meta", (s.authorName || "مستخدم") + " · " + timeAgo(s.createdAt));
+  card.append(meta);
+  const close = el("button", "story-close", "×");
+  close.type = "button";
+  close.setAttribute("aria-label", "اقفل القصة");
+  close.addEventListener("click", () => view.remove());
+  view.addEventListener("click", (e) => { if (e.target === view) view.remove(); });
+  view.append(card, close);
+  document.body.append(view);
+}
+
+on("#story-cancel", "click", () => { $("#story-modal").hidden = true; });
+on("#story-save", "click", async () => {
+  const text = $("#story-text").value.trim();
+  if (!text) return;
+  const btn = $("#story-save");
+  btn.disabled = true;
+  try {
+    await addStory({ text, color: $("#story-color").value });
+    $("#story-modal").hidden = true;
+    $("#story-text").value = "";
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أنشر القصة");
+  } finally { btn.disabled = false; }
+});
+
+/* ======================= live text rooms ================================ */
+function openRooms() {
+  show("rooms");
+  renderRooms();
+}
+
+function renderRooms() {
+  const list = $("#rooms-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.rooms.length) { list.append(el("div", "empty", "لسه مفيش غرف. افتح أول واحدة.")); return; }
+  state.rooms.forEach((r) => {
+    const card = el("div", "post-card");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    card.append(el("div", "post-title", r.name || "غرفة"));
+    if (r.topic) card.append(el("div", "post-preview", r.topic));
+    const meta = el("div", "post-meta");
+    meta.append(el("span", null, r.closed ? "مقفولة" : "مفتوحة"));
+    meta.append(el("span", null, "·"));
+    meta.append(el("span", null, timeAgo(r.lastAt)));
+    card.append(meta);
+    card.addEventListener("click", () => openRoom(r.id));
+    list.append(card);
+  });
+}
+
+function stopRoomWatching() {
+  state.roomUnsubs.forEach((u) => { try { u(); } catch {} });
+  state.roomUnsubs = [];
+}
+
+function openRoom(id) {
+  stopRoomWatching();
+  state.roomId = id; state.room = null; state.roomMessages = [];
+  show("room");
+  renderRoom();
+  state.roomUnsubs.push(watchRoom(id, (r) => { state.room = r; renderRoom(); }));
+  state.roomUnsubs.push(watchRoomMessages(id, (m) => { state.roomMessages = m; renderRoomMessages(); }));
+}
+
+function renderRoom() {
+  const r = state.room;
+  if (!r) return;
+  $("#room-name").textContent = r.name || "غرفة";
+  $("#room-topic").textContent = r.topic || "";
+  const meta = $("#room-meta");
+  meta.innerHTML = "";
+  meta.append(el("span", "comm-pill", r.closed ? "مقفولة" : "شغالة دلوقتي"));
+  meta.append(el("span", null, "فتحها " + (r.ownerName || "مستخدم")));
+  if (state.user && (state.user.uid === r.ownerId || state.isOwner)) {
+    const t = el("button", "btn ghost", r.closed ? "افتحها تاني" : "اقفل الغرفة");
+    t.type = "button";
+    t.addEventListener("click", async () => {
+      t.disabled = true;
+      try { await setRoomClosed(r.id, !r.closed); }
+      catch (ex) { alert(ex?.message || "مش عارف أغيّر حالة الغرفة"); }
+      finally { t.disabled = false; }
+    });
+    meta.append(t);
+  }
+  const form = $("#room-form");
+  if (form) {
+    const canWrite = Boolean(state.user) && !r.closed && !state.suspended;
+    $("#room-input").disabled = !canWrite;
+    $("#room-send").disabled = !canWrite;
+  }
+}
+
+function renderRoomMessages() {
+  const box = $("#room-messages");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.roomMessages.length) { box.append(el("div", "empty", "لسه مفيش كلام في الغرفة.")); return; }
+  state.roomMessages.forEach((m) => {
+    const row = el("div", "room-msg");
+    row.append(el("div", "who", (m.authorName || "مستخدم") + " · " + timeAgo(m.createdAt)));
+    row.append(el("div", "body", m.text || ""));
+    box.append(row);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+on("#nav-rooms", "click", () => openRooms());
+on("#rooms-back", "click", () => show("feed"));
+on("#room-back", "click", () => { stopRoomWatching(); state.roomId = null; state.room = null; openRooms(); });
+on("#room-new", "click", () => { $("#room-modal").hidden = false; $("#room-name-in").focus(); });
+on("#room-cancel", "click", () => { $("#room-modal").hidden = true; });
+on("#room-save", "click", async () => {
+  const name = $("#room-name-in").value.trim();
+  const topic = $("#room-topic-in").value.trim();
+  if (name.length < 2) return;
+  const btn = $("#room-save");
+  btn.disabled = true;
+  try {
+    const id = await createRoom({ name, topic });
+    $("#room-modal").hidden = true;
+    $("#room-name-in").value = ""; $("#room-topic-in").value = "";
+    openRoom(id);
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أفتح الغرفة");
+  } finally { btn.disabled = false; }
+});
+on("#room-form", "submit", async (e) => {
+  e.preventDefault();
+  const input = $("#room-input");
+  const text = input.value.trim();
+  if (!text || !state.roomId) return;
+  input.value = "";
+  try { await sendRoomMessage(state.roomId, text); }
+  catch (ex) { alert(ex?.message || "الرسالة مامشيت"); }
+});
+
+/* ======================= what people cited, unverified ================== */
+// The reader judges, not the model. Every link someone wrote in the comments is
+// listed as theirs, with the site it points to, and marked as not checked.
+function citedSources() {
+  const seen = new Map();
+  const re = /(https?:\/\/[^\s<>"'()]+)/g;
+  state.comments.forEach((c) => {
+    const found = String(c.body || "").match(re) || [];
+    found.forEach((raw) => {
+      const url = raw.replace(/[.,،؛)\]]+$/, "");
+      if (url.length > 400) return;
+      if (seen.has(url)) return;
+      let host = "";
+      try { host = new URL(url).hostname.replace(/^www\./, ""); } catch { return; }
+      seen.set(url, { url, host, by: c.authorName || "مستخدم", id: c.id });
+    });
+  });
+  return [...seen.values()].slice(0, 8);
+}
+
+function renderSources() {
+  const box = $("#sources-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const rows = citedSources();
+  if (!rows.length) { box.hidden = true; return; }
+  box.hidden = false;
+  box.append(el("div", "h", "مصادر ذكرها الناس في النقاش"));
+  box.append(el("div", "sub", "دي لينكات كتبها المشاركين نفسهم. إحنا عرضناها زي ما هي ومن غير ما نتأكد منها، والحكم ليك."));
+  rows.forEach((s) => {
+    const a = document.createElement("a");
+    a.href = s.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer nofollow";
+    a.textContent = s.url.replace(/^https?:\/\//, "").slice(0, 70);
+    a.setAttribute("aria-label", "مصدر من " + s.by + ": " + s.host);
+    const host = el("span", "host", " · " + s.host + " · من " + s.by);
+    const wrap = el("div", null);
+    wrap.append(a, host);
+    box.append(wrap);
+  });
 }
