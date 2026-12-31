@@ -237,3 +237,28 @@ export function thumbOf(userDoc) {
 export function limitsText() {
   return `البروفايل ${LIMITS.photo.width}×${LIMITS.photo.height} والحد ${LIMITS.photo.label} · الغلاف ${LIMITS.cover.width}×${LIMITS.cover.height} والحد ${LIMITS.cover.label}`;
 }
+
+// A voice note in a discussion: sixty seconds at most, compressed by the phone
+// before it leaves, and refused rather than trimmed when it runs long. It goes
+// through the same unsigned preset as pictures, which is limited to a short
+// list of formats, so a tampered client cannot store anything else.
+export const VOICE_MAX_SECONDS = 60;
+export const VOICE_MAX_BYTES = 1200 * 1024;
+
+export async function putVoice(uid, blob, seconds) {
+  const secs = Math.round(Number(seconds) || 0);
+  if (secs < 1) throw new Error("التسجيل قصير أوي، جرّب تاني.");
+  if (secs > VOICE_MAX_SECONDS) throw new Error("التسجيل أطول من ٦٠ ثانية. سجّل تاني في حدود دقيقة.");
+  if (blob.size > VOICE_MAX_BYTES) throw new Error("الملف أكبر من المسموح. جرّب تسجيل أقصر.");
+  const form = new FormData();
+  form.append("file", blob, `${uid}-voice.webm`);
+  form.append("upload_preset", cloudinaryConfig.uploadPreset);
+  form.append("folder", cloudinaryConfig.folder || "wasla/echo");
+  form.append("tags", `uid_${uid},kind_voice`);
+  const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudinaryConfig.cloudName}/video/upload`, {
+    method: "POST", body: form
+  });
+  if (!res.ok) throw new Error("مش عارف أرفع التسجيل دلوقتي.");
+  const j = await res.json();
+  return { url: j.secure_url, path: j.public_id, secs, bytes: j.bytes };
+}

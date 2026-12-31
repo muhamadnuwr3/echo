@@ -16,7 +16,7 @@ import {
   watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
   watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs
 } from "./api.js";
-import { generateSummary, aiEnabled, askDiscussion } from "./ai.js";
+import { generateSummary, aiEnabled, askDiscussion, translateText } from "./ai.js";
 import * as storage from "./storage.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -81,7 +81,7 @@ const state = {
   blocked: new Set(), blockedUnsub: null, reportTarget: null,
   suspended: null, suspUnsub: null, reports: [], modUnsub: null, isOwner: false,
   modFilter: "all", modDays: 0, modlog: [], modlogUnsub: null, rulesEdit: false,
-  askAnswer: null, askBusy: false, askError: "",
+  askAnswer: null, askBusy: false, askError: "", voice: null,
   bookmarks: new Set(), savedPosts: [], votes: [], voteUnsub: null,
   stories: [], rooms: [], roomId: null, room: null, roomMessages: [], roomUnsubs: [],
   prefs: {}, savedBack: "feed"
@@ -843,7 +843,7 @@ function checkOwner() {
   } else {
     state.modlog = [];
   }
-  const pill = $("#nav-mod");
+  const pill = $("#more-mod");
   if (pill) pill.hidden = !state.isOwner;
 }
 
@@ -928,7 +928,7 @@ function renderModeration() {
   renderModlog();
 }
 
-on("#nav-mod", "click", () => openModeration());
+/* moderation is opened from the المزيد sheet now */
 on("#mod-back", "click", () => show("feed"));
 
 // A suspended account sees why, and can ask for a review from the same banner.
@@ -1160,6 +1160,8 @@ function renderFeed() {
 function openComposer(communityId) {
   $("#new-form").reset();
   state.pollMode = false;
+  state.voice = null;
+  voiceStatus("", false);
   $("#poll-fields").hidden = true;
   $("#poll-toggle").setAttribute("aria-pressed", "false");
   state.postCommunity = communityId || null;
@@ -1207,7 +1209,8 @@ on("#new-form", "submit", async (e) => {
     const id = await createDiscussion({
       title, body, communityId: state.postCommunity,
       kind: state.pollMode ? "poll" : "discussion", poll,
-      video: videoId ? { id: videoId, url: videoRaw } : null
+      video: videoId ? { id: videoId, url: videoRaw } : null,
+      voice: state.voice || null
     });
     $("#new-modal").hidden = true;
     openPost(id);
@@ -1303,6 +1306,7 @@ function renderStats() {
     if (state.post && !state.signedOut) tools.append(bookmarkButton(state.post));
   }
   renderVideo();
+  renderVoice();
   renderSources();
   if (state.post && state.post.kind === "poll") renderPoll();
   box.append(mk(ICON.chat, state.comments.length, "تعليق"));
@@ -2531,7 +2535,7 @@ function renderSettings() {
 }
 
 on("#nav-explore", "click", () => openExplore());
-on("#nav-saved", "click", () => openSaved());
+/* saved is opened from the المزيد sheet now */
 on("#explore-back", "click", () => show("feed"));
 on("#saved-back", "click", () => show(state.savedBack || "feed"));
 on("#settings-back", "click", () => { const back = state.profileUid ? "profile" : "feed"; show(back); if (back === "profile") renderProfile(); });
@@ -2794,7 +2798,7 @@ function renderRoomMessages() {
   box.scrollTop = box.scrollHeight;
 }
 
-on("#nav-rooms", "click", () => openRooms());
+/* rooms are opened from the المزيد sheet now */
 on("#rooms-back", "click", () => show("feed"));
 on("#room-back", "click", () => { stopRoomWatching(); state.roomId = null; state.room = null; openRooms(); });
 on("#room-new", "click", () => { $("#room-modal").hidden = false; $("#room-name-in").focus(); });
@@ -2866,3 +2870,151 @@ function renderSources() {
     box.append(wrap);
   });
 }
+
+/* ======================= a voice note in a discussion ==================== */
+// Recording stops itself at sixty seconds. Anything longer is refused, never
+// quietly cut, because a trimmed recording would be a different statement.
+let recorder = null;
+let recChunks = [];
+let recStart = 0;
+let recTimer = null;
+let recSeconds = 0;
+
+function voiceStatus(text, show = true) {
+  const box = $("#voice-status");
+  if (!box) return;
+  box.textContent = text || "";
+  box.hidden = !show;
+}
+
+function stopRecordingTracks() {
+  if (recorder) {
+    try { recorder.stream.getTracks().forEach((t) => t.stop()); } catch {}
+  }
+}
+
+async function startRecording() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    voiceStatus("الجهاز أو المتصفح ده مش بيسجّل صوت.");
+    return;
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  recChunks = [];
+  recorder = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "" });
+  recorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
+  recorder.onstop = async () => {
+    clearInterval(recTimer);
+    recTimer = null;
+    const secs = Math.max(1, Math.round((Date.now() - recStart) / 1000));
+    recSeconds = secs;
+    stopRecordingTracks();
+    $("#voice-rec").classList.remove("recording");
+    $("#voice-rec").setAttribute("aria-pressed", "false");
+    $("#voice-rec").textContent = "سجّل صوتك";
+    if (secs > 60) {
+      state.voice = null;
+      voiceStatus("التسجيل كان " + secs + " ثانية، والحد دقيقة. اتمسح، سجّل تاني.");
+      return;
+    }
+    voiceStatus("بنرفع التسجيل…");
+    try {
+      const blob = new Blob(recChunks, { type: recorder.mimeType || "audio/webm" });
+      const out = await storage.putVoice(state.user.uid, blob, secs);
+      state.voice = out;
+      voiceStatus("التسجيل جاهز: " + secs + " ثانية. هيترفق بالنقاش.");
+    } catch (ex) {
+      state.voice = null;
+      voiceStatus(ex?.message || "الرفع مامشيش.");
+    }
+  };
+  recorder.start();
+  recStart = Date.now();
+  $("#voice-rec").classList.add("recording");
+  $("#voice-rec").setAttribute("aria-pressed", "true");
+  $("#voice-rec").textContent = "إيقاف التسجيل";
+  voiceStatus("بنسجّل… ٠ ثانية من ٦٠");
+  recTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - recStart) / 1000);
+    voiceStatus("بنسجّل… " + s + " ثانية من ٦٠");
+    if (s >= 60 && recorder && recorder.state === "recording") recorder.stop();
+  }, 500);
+}
+
+on("#voice-rec", "click", async () => {
+  if (!state.user) { show("auth"); return; }
+  if (recorder && recorder.state === "recording") { recorder.stop(); return; }
+  try { await startRecording(); }
+  catch (ex) { voiceStatus("مفيش إذن للتسجيل من المتصفح."); }
+});
+
+function renderVoice() {
+  const box = $("#voice-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || !p.voice || !p.voice.url) { box.hidden = true; return; }
+  box.hidden = false;
+  box.append(el("div", "h", "تسجيل صوتي · " + (p.voice.secs || 0) + " ثانية · من صاحب النقاش"));
+  const a = document.createElement("audio");
+  a.controls = true;
+  a.preload = "none";
+  a.src = p.voice.url;
+  a.setAttribute("aria-label", "تسجيل صوتي في النقاش");
+  box.append(a);
+}
+
+/* ======================= translation, on demand only ==================== */
+// Nothing is translated until someone asks, and what comes back is shown as a
+// translation of the discussion, never as the author's own words.
+on("#tr-btn", "click", async () => {
+  const btn = $("#tr-btn");
+  const box = $("#tr-box");
+  if (!state.post) return;
+  const target = ($("#tr-target") && $("#tr-target").value) || "en";
+  btn.disabled = true;
+  btn.textContent = "بنترجم…";
+  try {
+    const source = [state.post.title, state.post.body].filter(Boolean).join("\n\n");
+    const out = await translateText({ text: source, target });
+    box.hidden = false;
+    box.innerHTML = "";
+    box.append(el("div", "h",
+      "ترجمة آلية " + (target === "en" ? "إلى الإنجليزية" : "إلى العربية") + " · مش كلام صاحب النقاش"));
+    box.append(el("div", "t", out));
+  } catch (ex) {
+    box.hidden = false;
+    box.innerHTML = "";
+    box.append(el("div", "h", "الترجمة مامشيت"));
+    box.append(el("div", "t", ex?.message || "جرّب تاني."));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "ترجم النقاش";
+  }
+});
+
+/* The brand mark is his phoenix. If the picture cannot load for any reason the
+   header shows the letter instead of a broken image, and says so to a reader. */
+(function brandFallback() {
+  const box = $("#brand-mark");
+  if (!box) return;
+  const img = box.querySelector("img");
+  if (!img) return;
+  img.addEventListener("error", () => {
+    box.classList.add("fallback");
+    box.textContent = "ع";
+    box.setAttribute("role", "img");
+    box.setAttribute("aria-label", "شعار WASLA");
+  });
+})();
+
+/* ======================= the rest of the tabs, behind المزيد ============ */
+on("#nav-more", "click", () => {
+  const mod = $("#more-mod");
+  if (mod) mod.hidden = !state.isOwner;
+  $("#more-modal").hidden = false;
+});
+on("#more-close", "click", () => { $("#more-modal").hidden = true; });
+on("#more-explore", "click", () => { $("#more-modal").hidden = true; openExplore(); });
+on("#more-rooms", "click", () => { $("#more-modal").hidden = true; openRooms(); });
+on("#more-saved", "click", () => { $("#more-modal").hidden = true; openSaved(); });
+on("#more-mod", "click", () => { $("#more-modal").hidden = true; openModeration(); });
