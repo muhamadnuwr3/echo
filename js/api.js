@@ -72,7 +72,7 @@ export function watchDiscussions(cb) {
   );
 }
 
-export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null }) {
+export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null, video = null }) {
   const u = auth.currentUser;
   const ref = doc(collection(db, "posts"));
   const batch = writeBatch(db);
@@ -89,7 +89,8 @@ export async function createDiscussion({ title, body, communityId, kind = "discu
     updatedAt: serverTimestamp(),
     communityId: communityId || null,
     visibility: "public",
-    ...(poll && poll.length ? { poll: { options: poll } } : {})
+    ...(poll && poll.length ? { poll: { options: poll } } : {}),
+    ...(video && video.id ? { video: { id: video.id, url: video.url } } : {})
   });
   await batch.commit();
   return ref.id;
@@ -736,4 +737,121 @@ export async function logMod(action, target, note) {
     byName: auth.currentUser?.displayName || "",
     at: serverTimestamp()
   });
+}
+
+// ---- owner backup (stage H) ----------------------------------------------
+//
+// A backup is taken by the owner's own browser, so it costs nothing and needs
+// no paid export. It reads every collection the owner is allowed to read and
+// returns one object; the caller turns it into a file. Firebase's automated
+// backups are a paid feature, which is why this exists.
+export async function exportEverything() {
+  const out = { takenAt: new Date().toISOString(), users: [], posts: [], communities: [], reports: [], usernames: [] };
+  const grab = async (path, limitN = 500) => {
+    const snap = await getDocs(query(collection(db, path), limit(limitN)));
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  };
+  out.users = await grab("users");
+  out.communities = await grab("communities");
+  out.usernames = await grab("usernames");
+  const posts = await grab("posts");
+  for (const p of posts) {
+    let comments = [];
+    try { comments = await grab(`posts/${p.id}/comments`); } catch (e) { console.error(e); }
+    out.posts.push({ ...p, comments });
+  }
+  try { out.reports = await grab("reports"); } catch (e) { console.error(e); }
+  out.counts = {
+    users: out.users.length,
+    posts: out.posts.length,
+    comments: out.posts.reduce((n, p) => n + p.comments.length, 0),
+    communities: out.communities.length,
+    reports: out.reports.length
+  };
+  return out;
+}
+
+// ---- stories (text on a colour, 24 hours) --------------------------------
+export function watchStories(cb) {
+  const q = query(collection(db, "stories"), orderBy("createdAt", "desc"), limit(60));
+  return onSnapshot(q, (snap) => {
+    const now = Date.now();
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      .filter((s) => {
+        const end = s.expiresAt && typeof s.expiresAt.toMillis === "function" ? s.expiresAt.toMillis() : 0;
+        return end > now;
+      });
+    cb(rows);
+  }, (err) => { console.error(err); cb([]); });
+}
+
+export async function addStory({ text, color }) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const ref = doc(collection(db, "stories"));
+  await setDoc(ref, {
+    authorId: u.uid,
+    authorName: u.displayName || "مستخدم",
+    text: String(text || "").slice(0, 280),
+    color: String(color || "#7c3aed").slice(0, 20),
+    createdAt: serverTimestamp(),
+    expiresAt: Timestamp.fromMillis(Date.now() + 24 * 3600 * 1000)
+  });
+  return ref.id;
+}
+
+export async function deleteStory(id) {
+  await deleteDoc(doc(db, "stories", id));
+}
+
+// ---- live text rooms -----------------------------------------------------
+export function watchRooms(cb) {
+  const q = query(collection(db, "rooms"), orderBy("lastAt", "desc"), limit(50));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+    (err) => { console.error(err); cb([]); });
+}
+
+export async function createRoom({ name, topic }) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const ref = doc(collection(db, "rooms"));
+  await setDoc(ref, {
+    name: String(name || "").trim().slice(0, 60),
+    topic: String(topic || "").trim().slice(0, 200),
+    ownerId: u.uid,
+    ownerName: u.displayName || "مستخدم",
+    closed: false,
+    createdAt: serverTimestamp(),
+    lastAt: serverTimestamp()
+  });
+  return ref.id;
+}
+
+export function watchRoom(id, cb) {
+  return onSnapshot(doc(db, "rooms", id), (s) => cb(s.exists() ? { id: s.id, ...s.data() } : null));
+}
+
+export function watchRoomMessages(id, cb) {
+  const q = query(collection(db, "rooms", id, "messages"), orderBy("createdAt", "asc"), limit(300));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+    (err) => { console.error(err); cb([]); });
+}
+
+export async function sendRoomMessage(id, text) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const ref = doc(collection(db, "rooms", id, "messages"));
+  const batch = writeBatch(db);
+  batch.set(ref, {
+    authorId: u.uid,
+    authorName: u.displayName || "مستخدم",
+    text: String(text || "").trim().slice(0, 1000),
+    createdAt: serverTimestamp()
+  });
+  batch.update(doc(db, "rooms", id), { lastAt: serverTimestamp() });
+  await batch.commit();
+}
+
+export async function setRoomClosed(id, closed) {
+  await updateDoc(doc(db, "rooms", id), { closed: Boolean(closed), lastAt: serverTimestamp() });
 }
