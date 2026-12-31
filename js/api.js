@@ -677,3 +677,63 @@ export async function savePrefs(uid, prefs) {
   await setDoc(doc(db, "users", uid, "prefs", "app"),
     { ...prefs, updatedAt: serverTimestamp() }, { merge: true });
 }
+
+// ---- community roles, rules and a pinned discussion (stage F) -------------
+//
+// A member document carries a role. Only the owner hands out roles, and a mod
+// can never touch the owner or another mod's role.
+export async function setMemberRole(cid, uid, role) {
+  // The role list lives on the community itself: adding someone to it is the
+  // whole act, and taking them out is removing them from the array.
+  await updateDoc(doc(db, "communities", cid),
+    { mods: role === "mod" ? arrayUnion(uid) : arrayRemove(uid) });
+}
+
+export async function removeMember(cid, uid) {
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "communities", cid, "members", uid));
+  batch.update(doc(db, "communities", cid), { memberCount: increment(-1) });
+  await batch.commit();
+}
+
+export async function saveCommunityMeta(cid, patch) {
+  const out = { updatedAt: serverTimestamp() };
+  if (patch.rules !== undefined) out.rules = String(patch.rules).slice(0, 1000);
+  if (patch.pinnedPostId !== undefined) out.pinnedPostId = patch.pinnedPostId;
+  await updateDoc(doc(db, "communities", cid), out);
+}
+
+// ---- moderation with a duration, and a log of what was done (stage G) ----
+//
+// A suspension may carry an end. An expired one stops applying on its own,
+// because the rules compare it with the request time rather than trusting the
+// client to clear it.
+export async function suspendUserFor(uid, reason, days) {
+  const doc = {
+    reason: String(reason || "").slice(0, 300),
+    by: auth.currentUser?.uid || null,
+    at: serverTimestamp()
+  };
+  // A permanent suspension carries no end date at all, so the rule's comparison
+  // never sees a null where it expects a time.
+  if (days) doc.until = Timestamp.fromMillis(Date.now() + days * 86400000);
+  await setDoc(doc(db, "suspended", uid), doc);
+}
+
+export function watchModlog(cb) {
+  const q = query(collection(db, "modlog"), orderBy("at", "desc"), limit(50));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+    (err) => { console.error(err); cb([]); });
+}
+
+export async function logMod(action, target, note) {
+  const ref = doc(collection(db, "modlog"));
+  await setDoc(ref, {
+    action: String(action || "").slice(0, 40),
+    target: String(target || "").slice(0, 200),
+    note: String(note || "").slice(0, 300),
+    by: auth.currentUser?.uid || null,
+    byName: auth.currentUser?.displayName || "",
+    at: serverTimestamp()
+  });
+}

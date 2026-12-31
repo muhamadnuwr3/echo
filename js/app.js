@@ -12,6 +12,7 @@ import {
   chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
+  setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod,
   watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion } from "./ai.js";
@@ -78,6 +79,7 @@ const state = {
   dms: [], dmUnsubs: [], chatOther: null, messages: [], msgUnsub: null,
   blocked: new Set(), blockedUnsub: null, reportTarget: null,
   suspended: null, suspUnsub: null, reports: [], modUnsub: null, isOwner: false,
+  modFilter: "all", modDays: 0, modlog: [], modlogUnsub: null, rulesEdit: false,
   askAnswer: null, askBusy: false, askError: "",
   bookmarks: new Set(), savedPosts: [], votes: [], voteUnsub: null,
   prefs: {}, savedBack: "feed"
@@ -397,6 +399,46 @@ function renderCommunity() {
     });
     actions.append(d);
   }
+  // Who am I inside this community, and what am I allowed to do here.
+  const mods = c.mods || [];
+  const myRole = isOwner ? "owner" : (state.user && mods.includes(state.user.uid) ? "mod" : "member");
+  const canMod = Boolean(state.user) && (myRole === "owner" || myRole === "mod");
+
+  const rulesBox = $("#c-rules");
+  rulesBox.innerHTML = "";
+  if (c.rules || canMod) {
+    rulesBox.hidden = false;
+    rulesBox.append(el("div", "h", "قواعد المجتمع"));
+    if (state.rulesEdit && canMod) {
+      const ta = el("textarea");
+      ta.value = c.rules || "";
+      ta.rows = 5;
+      ta.maxLength = 1000;
+      ta.setAttribute("aria-label", "قواعد المجتمع");
+      ta.style.width = "100%";
+      const save = el("button", "btn", "حفظ القواعد");
+      save.type = "button";
+      save.addEventListener("click", async () => {
+        save.disabled = true;
+        try { await saveCommunityMeta(c.id, { rules: ta.value }); state.rulesEdit = false; renderCommunity(); }
+        catch (ex) { alert(ex?.message || "مش عارف أحفظ"); }
+        finally { save.disabled = false; }
+      });
+      rulesBox.append(ta, save);
+    } else {
+      rulesBox.append(el("div", null, c.rules || "لسه مفيش قواعد مكتوبة."));
+      if (canMod) {
+        const e2 = el("button", "mini", "تعديل القواعد");
+        e2.type = "button";
+        e2.style.cssText = "background:none;border:0;color:var(--accent);font:inherit;font-size:12px;text-decoration:underline;cursor:pointer;padding:6px 0 0";
+        e2.addEventListener("click", () => { state.rulesEdit = true; renderCommunity(); });
+        rulesBox.append(e2);
+      }
+    }
+  } else {
+    rulesBox.hidden = true;
+  }
+
   $("#c-post-new").hidden = !state.user;
   $("#c-members-count").textContent = state.communityMembers.length ? "· " + state.communityMembers.length : "";
 
@@ -407,6 +449,37 @@ function renderCommunity() {
     const chip = el("div", "c-member");
     chip.append(avatarFor(m.id, m.displayName, "av"));
     chip.append(el("span", null, m.displayName || "مستخدم"));
+    const r = m.id === c.ownerId ? "owner" : (mods.includes(m.id) ? "mod" : "member");
+    if (r !== "member") chip.append(el("span", "role", r === "owner" ? "صاحب المجتمع" : "مشرف"));
+    // The owner can hand out and take back the mod role; a mod can only remove
+    // plain members. Nobody can act on the owner.
+    if (state.user && m.id !== state.user.uid && m.id !== c.ownerId) {
+      if (myRole === "owner") {
+        const t = el("button", "mini", r === "mod" ? "شيل الإشراف" : "خلّيه مشرف");
+        t.type = "button";
+        t.setAttribute("aria-label", (r === "mod" ? "إلغاء إشراف " : "ترقية ") + (m.displayName || ""));
+        t.addEventListener("click", async () => {
+          t.disabled = true;
+          try { await setMemberRole(c.id, m.id, r === "mod" ? "member" : "mod"); }
+          catch (ex) { alert(ex?.message || "مش عارف أغيّر الدور"); }
+          finally { t.disabled = false; }
+        });
+        chip.append(t);
+      }
+      if (canMod && (myRole === "owner" || r === "member")) {
+        const x = el("button", "mini", "إزالة");
+        x.type = "button";
+        x.setAttribute("aria-label", "إزالة " + (m.displayName || "") + " من المجتمع");
+        x.addEventListener("click", async () => {
+          if (!confirm("تشيل " + (m.displayName || "العضو") + " من المجتمع؟")) return;
+          x.disabled = true;
+          try { await removeMember(c.id, m.id); }
+          catch (ex) { alert(ex?.message || "مش عارف أشيله"); }
+          finally { x.disabled = false; }
+        });
+        chip.append(x);
+      }
+    }
     mem.append(chip);
   });
 
@@ -415,7 +488,9 @@ function renderCommunity() {
   if (!state.communityPosts.length) {
     box.append(el("div", "empty", "لسه مفيش نقاش في المجتمع ده."));
   } else {
-    state.communityPosts.forEach((d) => {
+    const pinned = state.communityPosts.find((d) => d.id === c.pinnedPostId);
+    const ordered = pinned ? [pinned, ...state.communityPosts.filter((d) => d.id !== pinned.id)] : state.communityPosts;
+    ordered.forEach((d) => {
       const card = el("div", "post-card");
       card.setAttribute("role", "button");
       card.tabIndex = 0;
@@ -425,10 +500,25 @@ function renderCommunity() {
       card.append(who);
       card.append(el("div", "post-title", d.title));
       if (d.body) card.append(el("div", "post-preview", d.body));
+      if (d.id === c.pinnedPostId) card.append(el("span", "pin-chip", "مثبّت"));
       const meta2 = el("div", "post-meta");
       meta2.append(el("span", null, `${d.commentCount || 0} تعليق`));
       meta2.append(el("span", null, "·"));
       meta2.append(el("span", null, timeAgo(d.lastActivityAt)));
+      if (canMod) {
+        const pin = el("button", "mini", d.id === c.pinnedPostId ? "شيل التثبيت" : "ثبّت");
+        pin.type = "button";
+        pin.style.cssText = "background:none;border:0;color:var(--accent);font:inherit;font-size:11.5px;text-decoration:underline;cursor:pointer";
+        pin.setAttribute("aria-label", (d.id === c.pinnedPostId ? "إلغاء تثبيت " : "تثبيت ") + (d.title || ""));
+        pin.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          pin.disabled = true;
+          try { await saveCommunityMeta(c.id, { pinnedPostId: d.id === c.pinnedPostId ? null : d.id }); }
+          catch (ex) { alert(ex?.message || "مش عارف أثبّت"); }
+          finally { pin.disabled = false; }
+        });
+        meta2.append(pin);
+      }
       card.append(meta2);
       card.addEventListener("click", () => openPost(d.id));
       box.append(card);
@@ -743,6 +833,14 @@ const OWNER_EMAIL = "mohamedahmed90016@gmail.com";
 
 function checkOwner() {
   state.isOwner = Boolean(state.user && state.user.email === OWNER_EMAIL);
+  if (state.modlogUnsub) { try { state.modlogUnsub(); } catch {} state.modlogUnsub = null; }
+  // The log is the owner's, so only the owner listens to it. Anyone else asking
+  // would just be refused by the rules and log an error.
+  if (state.isOwner) {
+    state.modlogUnsub = watchModlog((rows) => { state.modlog = rows; renderModlog(); });
+  } else {
+    state.modlog = [];
+  }
   const pill = $("#nav-mod");
   if (pill) pill.hidden = !state.isOwner;
 }
@@ -785,7 +883,13 @@ function renderModeration() {
     list.append(el("div", "empty", "مفيش إبلاغات مفتوحة."));
     return;
   }
-  state.reports.forEach((r) => {
+  const rows = state.reports.filter((r) => state.modFilter === "all" || r.targetType === state.modFilter);
+  if (!rows.length) {
+    list.append(el("div", "empty", "مفيش إبلاغات في الفلتر ده."));
+    renderModlog();
+    return;
+  }
+  rows.forEach((r) => {
     const card = el("div", "mod-card");
     const top = el("div", "mod-top");
     top.append(el("span", null, reportTargetText(r)));
@@ -813,12 +917,13 @@ function renderModeration() {
       acts.append(mk("حذف المحتوى", "danger", () => removeContent({ postId, commentId })));
     }
     if (r.targetOwnerId) {
-      acts.append(mk("إيقاف الحساب", "danger", () => suspendUser(r.targetOwnerId, r.reason)));
+      acts.append(mk("إيقاف الحساب", "danger", () => suspendWithDuration(r.targetOwnerId, r.reason)));
     }
     acts.append(mk("تجاهل", "", async () => {}));
     card.append(acts);
     list.append(card);
   });
+  renderModlog();
 }
 
 on("#nav-mod", "click", () => openModeration());
@@ -2431,4 +2536,39 @@ function watchVotesFor(postId) {
     state.votes = rows;
     if (state.screen === "post" && state.postId === postId) renderPoll();
   });
+}
+
+/* ======================= stage G: moderation tools ======================= */
+on("#mod-filter", "change", (e) => { state.modFilter = e.target.value; renderModeration(); });
+on("#mod-days", "change", (e) => { state.modDays = Number(e.target.value) || 0; });
+
+function modlogRow(m) {
+  const row = el("div", "mod-log-row");
+  row.append(el("div", null, `${m.action || ""} · ${m.target || ""}`));
+  if (m.note) row.append(el("div", null, m.note));
+  row.append(el("div", "t", timeAgo(m.at)));
+  return row;
+}
+
+function renderModlog() {
+  const box = $("#mod-log");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.modlog.length) { box.append(el("div", "empty", "لسه مفيش إجراءات.")); return; }
+  state.modlog.slice(0, 20).forEach((m) => box.append(modlogRow(m)));
+}
+
+// The suspension button now asks how long, and every action leaves a line in
+// the log, so a decision can be reviewed later instead of remembered.
+const _suspendBase = suspendUser;
+async function suspendWithDuration(uid, reason) {
+  const days = Number(state.modDays) || 0;
+  try {
+    await suspendUserFor(uid, reason, days);
+    await logMod(days ? `إيقاف ${days} يوم` : "إيقاف دائم", uid, reason);
+  } catch (ex) {
+    // fall back to the plain suspension if the timed one is refused
+    await _suspendBase(uid, reason);
+    await logMod("إيقاف", uid, reason).catch(() => {});
+  }
 }

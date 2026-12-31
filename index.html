@@ -445,6 +445,23 @@
   ::placeholder{color:var(--muted-2);opacity:1}
   .card.visitor .post-title{color:var(--ink-strong)}
 
+  /* ---- stage F/G: community roles, pinned post, moderation log ---- */
+  .c-rules{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:11px 12px;margin:10px 0;
+    font-size:13px;line-height:1.75;white-space:pre-wrap;color:var(--ink)}
+  .c-rules .h{font-size:12px;font-weight:700;color:var(--muted-2);margin-bottom:5px}
+  .c-member{display:flex;align-items:center;gap:8px;background:var(--surface-2);border-radius:999px;
+    padding:5px 10px;font-size:12.5px;margin:0 6px 6px 0}
+  .c-member .role{font-size:11px;color:var(--accent)}
+  .c-member .mini{background:none;border:0;color:var(--muted-2);font:inherit;font-size:11px;
+    text-decoration:underline;cursor:pointer;padding:0 2px}
+  .pin-chip{display:inline-block;background:rgba(124,58,237,.18);color:var(--accent);border-radius:999px;
+    padding:2px 9px;font-size:11px;font-weight:700;margin-bottom:6px}
+  .mod-tools{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
+  .mod-tools select{font:inherit;background:var(--surface-2);color:var(--ink);border:1px solid var(--line);
+    border-radius:10px;padding:7px 9px;font-size:13px}
+  .mod-log-row{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:9px 11px;
+    margin-bottom:8px;font-size:12.5px;line-height:1.7}
+  .mod-log-row .t{color:var(--muted-2);font-size:11.5px}
   /* ---- stage C/D/E: saved, polls, explore, settings, accessibility ---- */
   .feed-nav{overflow-x:auto;flex-wrap:nowrap;-webkit-overflow-scrolling:touch;scrollbar-width:none}
   .feed-nav::-webkit-scrollbar{display:none}
@@ -611,6 +628,7 @@
     <p class="screen-sub" id="c-desc"></p>
     <div class="c-meta" id="c-meta"></div>
     <div class="c-actions" id="c-actions"></div>
+    <div class="c-rules" id="c-rules" hidden></div>
     <button class="btn" id="c-post-new" type="button" hidden>+ نقاش في المجتمع</button>
     <div class="section-title">الأعضاء <span id="c-members-count"></span></div>
     <div class="c-members" id="c-members"></div>
@@ -658,7 +676,24 @@
     <button class="back" id="mod-back" type="button" aria-label="رجوع">←</button>
     <h1 class="screen-title">الإبلاغات</h1>
     <p class="screen-sub">دي شاشة صاحب الموقع بس. محدش غيرك بيشوفها.</p>
+    <div class="mod-tools">
+      <select id="mod-filter" aria-label="فلترة الإبلاغات">
+        <option value="all">كل الإبلاغات</option>
+        <option value="post">نقاشات</option>
+        <option value="comment">تعليقات</option>
+        <option value="chat">رسائل خاصة</option>
+        <option value="summary">ملخصات</option>
+      </select>
+      <select id="mod-days" aria-label="مدة الإيقاف">
+        <option value="0">إيقاف دائم</option>
+        <option value="1">إيقاف يوم</option>
+        <option value="7">إيقاف ٧ أيام</option>
+        <option value="30">إيقاف ٣٠ يوم</option>
+      </select>
+    </div>
     <div id="mod-list"></div>
+    <div class="section-title">سجل الإجراءات</div>
+    <div id="mod-log"></div>
   </main>
 </section>
 
