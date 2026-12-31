@@ -215,7 +215,7 @@
     border-top:1px solid var(--line-strong);box-shadow:0 -8px 24px rgba(0,0,0,.45);
     padding:10px 14px calc(10px + env(safe-area-inset-bottom));margin-top:10px;
     backdrop-filter:none}
-  #screen-post main{padding-bottom:104px}
+  #screen-post main{padding-bottom:6px}
   .composer form{display:flex;gap:8px;align-items:flex-end;max-width:620px;margin:0 auto}
   .composer textarea{min-height:44px;max-height:110px;border-radius:14px;padding:10px 13px;font-size:14px}
   .composer .btn{width:auto;margin:0;padding:11px 16px;border-radius:14px;flex:0 0 auto}
@@ -269,6 +269,33 @@
   .edit-photo .avatar-lg{width:56px;height:56px;font-size:20px;border-width:2px}
   [hidden]{display:none !important}
   .bell{position:relative;background:var(--surface-2);border:0;border-radius:12px;width:38px;height:38px;font-size:16px;margin-left:6px;cursor:pointer}
+  /* search: one field, results as you type, nothing asked of the network per key */
+  .search-head{display:flex;gap:8px;align-items:center;margin-bottom:14px}
+  .search-head .back{position:static;margin:0;flex:0 0 auto}
+  .search-field{position:relative;flex:1;min-width:0}
+  .search-head input{width:100%;font-size:15px;padding-left:38px}
+  .search-head input::-webkit-search-cancel-button,
+  .search-head input::-webkit-search-decoration{-webkit-appearance:none;appearance:none;display:none}
+  .search-clear{position:absolute;left:8px;top:50%;transform:translateY(-50%);width:26px;height:26px;
+    border:0;border-radius:9px;background:var(--surface-2);color:var(--muted-2);font-size:15px;
+    line-height:1;cursor:pointer;display:grid;place-items:center}
+  .search-clear:hover{color:var(--ink)}
+  .search-hint{color:var(--muted-2);font-size:14px;text-align:center;padding:30px 14px;line-height:1.7}
+  .search-group{font-size:12px;font-weight:800;letter-spacing:.02em;color:var(--muted-2);
+    margin:16px 2px 8px}
+  .search-row{display:flex;gap:11px;align-items:flex-start;width:100%;text-align:right;
+    background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:12px;
+    margin-bottom:8px;cursor:pointer;color:var(--ink);font:inherit}
+  .search-row:active{background:var(--surface-2)}
+  .search-row .sr-main{flex:1;min-width:0}
+  .search-row .sr-title{font-weight:700;font-size:15px;margin-bottom:3px}
+  .search-row .sr-sub{font-size:12.5px;color:var(--muted-2);line-height:1.55}
+  .search-row .sr-tag{display:inline-block;font-size:11px;font-weight:700;color:var(--accent);
+    background:var(--accent-soft);border-radius:999px;padding:2px 8px;margin-top:6px}
+  .search-empty{text-align:center;padding:26px 14px;color:var(--muted-2);font-size:14px;line-height:1.8}
+  .search-empty b{color:var(--ink);display:block;margin-bottom:6px;font-size:15px}
+  .sr-av{width:38px;height:38px;border-radius:12px;flex:0 0 auto;display:grid;place-items:center;
+    font-weight:800;color:#fff;background:var(--accent)}
   .bell-count{position:absolute;top:-4px;left:-4px;background:var(--accent-2);color:var(--accent-ink);border-radius:999px;min-width:18px;height:18px;
     font-size:11px;line-height:18px;text-align:center;padding:0 4px;font-weight:700}
   .post-actions{display:flex;align-items:center;gap:6px;margin-top:8px}
@@ -338,6 +365,7 @@
   <div class="logo">ع</div>
   <div class="brand"><b>إيكو</b><span>ECHO · من WASLA</span></div>
   <div class="spacer"></div>
+  <button id="search-btn" class="bell" type="button" aria-label="بحث">🔍</button>
   <button id="bell" class="bell" type="button" aria-label="التنبيهات" hidden>🔔<span id="bell-count" class="bell-count" hidden></span></button>
   <button id="topbar-user" class="user-chip"></button>
 </header>
@@ -399,6 +427,21 @@
   </main>
 </section>
 
+
+<section id="screen-search" hidden>
+  <main>
+    <div class="search-head">
+      <button class="back" id="search-back" type="button" aria-label="رجوع">←</button>
+      <div class="search-field">
+        <input id="search-input" type="search" placeholder="دوّر على نقاش أو شخص…" autocomplete="off"
+               autocapitalize="off" spellcheck="false" />
+        <button type="button" id="search-clear" class="search-clear" aria-label="مسح" hidden>×</button>
+      </div>
+    </div>
+    <div class="search-hint" id="search-hint">اكتب كلمة، وندوّرلك عليها في النقاشات والتعليقات والناس.</div>
+    <div id="search-results"></div>
+  </main>
+</section>
 
 <section id="screen-notif" hidden>
   <main>
