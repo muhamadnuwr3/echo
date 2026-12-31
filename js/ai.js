@@ -6,6 +6,8 @@
 // ---------------------------------------------------------------------------
 import { gemini } from "./config.js";
 
+export const aiEnabled = Boolean(gemini.apiKey && gemini.apiKey.length > 10);
+
 const SYSTEM = [
   "أنت محلل نقاشات عربي محترف. بتقرا تعليقات نقاش وترجّع تحليل منظم بصيغة JSON فقط.",
   "قواعد صارمة:",

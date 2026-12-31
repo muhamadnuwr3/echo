@@ -3,7 +3,7 @@ import {
   watchDiscussions, createDiscussion, watchPost, watchComments, addComment,
   watchSummary, lockSummary, saveSummary, releaseLock
 } from "./api.js";
-import { generateSummary } from "./ai.js";
+import { generateSummary, aiEnabled } from "./ai.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const el = (tag, cls, text) => {
@@ -228,6 +228,7 @@ function renderSummary() {
   const meta = el("div", "sum-meta");
   if (state.generating) meta.textContent = "بيحدّث الملخص دلوقتي…";
   else if (s) meta.textContent = `مبني على ${s.basedOnCount || 0} تعليق · ${timeAgo(s.generatedAt)}`;
+  else if (!aiEnabled) meta.textContent = "الملخص الذكي متوقف في النسخة المنشورة";
   else meta.textContent = count < 2 ? "محتاج تعليقين على الأقل عشان يبدأ" : "لسه مفيش ملخص";
   head.append(meta);
   panel.append(head);
@@ -236,7 +237,10 @@ function renderSummary() {
     panel.append(el("div", "sum-loading", "بنجمع الآراء ونلخصها…"));
     return;
   }
-  if (!s) return;
+  if (!s) {
+    if (!aiEnabled) panel.append(el("div", "sum-loading", "النقاش شغال عادي. الملخص بالذكاء الاصطناعي محتاج مفتاح على السيرفر قبل ما يشتغل هنا."));
+    return;
+  }
 
   // dialect tabs
   const tabs = el("div", "tabs");
@@ -412,6 +416,7 @@ function scheduleRefresh(delay = 1500) {
 
 async function maybeRefresh() {
   if (!state.postId || state.generating) return;
+  if (!aiEnabled) return;
   const count = state.comments.length;
   if (count < 2) return;
   const s = state.summary;
