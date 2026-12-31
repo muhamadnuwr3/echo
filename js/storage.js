@@ -239,26 +239,68 @@ export function limitsText() {
 }
 
 // A voice note in a discussion: sixty seconds at most, compressed by the phone
-// before it leaves, and refused rather than trimmed when it runs long. It goes
-// through the same unsigned preset as pictures, which is limited to a short
-// list of formats, so a tampered client cannot store anything else.
+// before it leaves, and refused rather than trimmed when it runs long.
+//
+// Two things matter here. Cloudinary has no separate audio endpoint: sound is
+// uploaded to the video endpoint as a video resource, so the guardrail cannot
+// be the path. It is the preset: voice notes use their own unsigned preset that
+// allows only audio containers, so even a tampered client cannot push a video
+// or a picture through it. Pictures keep their own preset.
+//
+// The file name follows the recording, never a guess: Safari records audio/mp4
+// where Chrome records audio/webm, and naming an mp4 ".webm" gets it refused.
 export const VOICE_MAX_SECONDS = 60;
 export const VOICE_MAX_BYTES = 1200 * 1024;
+
+const AUDIO_EXT = {
+  "audio/webm": "webm",
+  "audio/ogg": "ogg",
+  "audio/mp4": "m4a",
+  "audio/m4a": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/aac": "aac",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3"
+};
+
+export function voiceExtension(type) {
+  const base = String(type || "").split(";")[0].trim().toLowerCase();
+  if (AUDIO_EXT[base]) return AUDIO_EXT[base];
+  if (base.startsWith("audio/")) {
+    const guess = base.slice(6).replace(/^x-/, "").replace(/[^a-z0-9]/g, "");
+    if (guess) return guess;
+  }
+  // A recorder that reports nothing still produces something; webm is what
+  // every engine that stays silent about it actually writes.
+  return "webm";
+}
 
 export async function putVoice(uid, blob, seconds) {
   const secs = Math.round(Number(seconds) || 0);
   if (secs < 1) throw new Error("التسجيل قصير أوي، جرّب تاني.");
   if (secs > VOICE_MAX_SECONDS) throw new Error("التسجيل أطول من ٦٠ ثانية. سجّل تاني في حدود دقيقة.");
   if (blob.size > VOICE_MAX_BYTES) throw new Error("الملف أكبر من المسموح. جرّب تسجيل أقصر.");
+  const ext = voiceExtension(blob.type);
   const form = new FormData();
-  form.append("file", blob, `${uid}-voice.webm`);
-  form.append("upload_preset", cloudinaryConfig.uploadPreset);
+  form.append("file", blob, `${uid}-voice.${ext}`);
+  // The voice preset allows audio containers only. If it is missing the upload
+  // is refused rather than silently falling back to the picture preset, which
+  // would reopen the hole this closes.
+  form.append("upload_preset", cloudinaryConfig.voicePreset || "echo_audio");
   form.append("folder", cloudinaryConfig.folder || "wasla/echo");
   form.append("tags", `uid_${uid},kind_voice`);
   const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudinaryConfig.cloudName}/video/upload`, {
     method: "POST", body: form
   });
-  if (!res.ok) throw new Error("مش عارف أرفع التسجيل دلوقتي.");
+  if (!res.ok) {
+    let why = "";
+    try { const j = await res.json(); why = (j && j.error && j.error.message) || ""; } catch {}
+    throw new Error(why.includes("not allowed")
+      ? "صيغة التسجيل دي مش مسموحة عندنا. جرّب متصفح تاني أو حدّث الصفحة."
+      : "مش عارف أرفع التسجيل دلوقتي.");
+  }
   const j = await res.json();
   return { url: j.secure_url, path: j.public_id, secs, bytes: j.bytes };
 }

@@ -26,6 +26,10 @@ export const gemini = {
 // never here and must never be added.
 export const cloudinaryConfig = {
   cloudName: "vf3oiu7u",
+  // Pictures.
   uploadPreset: "echo_upload",
+  // Voice notes. A separate unsigned preset that accepts audio containers only,
+  // so the video endpoint cannot be used to store anything else.
+  voicePreset: "echo_audio",
   folder: "wasla/echo"
 };
