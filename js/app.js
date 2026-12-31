@@ -690,7 +690,19 @@ function checkOwner() {
 }
 
 function openModeration() {
-  if (!state.isOwner) return;
+  if (!state.isOwner) {
+    // Not the site owner: say so plainly rather than showing an empty screen.
+    show("moderation");
+    const list = $("#mod-list");
+    if (list) {
+      list.innerHTML = "";
+      const box = el("div", "search-empty");
+      box.append(el("b", null, "الشاشة دي لصاحب الموقع بس"));
+      box.append(document.createTextNode("الإبلاغات بتوصل لحساب صاحب الموقع، ومحدش غير بيشوفها."));
+      list.append(box);
+    }
+    return;
+  }
   show("moderation");
   renderModeration();
   if (!state.modUnsub) {
@@ -886,7 +898,7 @@ function renderFeed() {
     list.append(el("div", "empty", "لسه مفيش نقاش. ابدأ أول واحد."));
     return;
   }
-  state.discussions.forEach((d) => {
+  state.discussions.filter((d) => !d.hidden).forEach((d) => {
     const card = el("div", "post-card");
     card.setAttribute("role", "button");
     card.tabIndex = 0;
@@ -997,7 +1009,7 @@ function openPost(postId) {
       $("#comments-list").innerHTML = "";
       return;
     }
-    $("#post-title").textContent = p.title;
+    $("#post-title").textContent = p.hidden ? "النقاش ده متخفي" : p.title;
     $("#post-body").textContent = p.body || "";
     renderStats();
     renderOwnerBar();
@@ -1265,8 +1277,8 @@ function renderComments() {
     list.append(el("div", "empty", "مفيش تعليقات. كن أول واحد يقول رأيه."));
     return;
   }
-  const roots = state.comments.filter((c) => !c.parentId);
-  const repliesOf = (id) => state.comments.filter((c) => c.parentId === id);
+  const roots = state.comments.filter((c) => !c.parentId && !c.hidden);
+  const repliesOf = (id) => state.comments.filter((c) => c.parentId === id && !c.hidden);
 
   const node = (c, isReply) => {
     const wrap = el("div", "comment" + (isReply ? " reply" : "") + (state.highlight.has(c.id) ? " hl" : ""));
