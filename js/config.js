@@ -19,6 +19,15 @@ export const gemini = {
   fallbackModel: "gemini-3.5-flash"
 };
 
+// Push notifications (Firebase Cloud Messaging). The VAPID key is the public
+// half of the Web Push key pair from the Firebase console:
+//   Project settings -> Cloud Messaging -> Web Push certificates -> Key pair.
+// It is public by design and safe in a page. While it is empty the app shows no
+// notification controls at all rather than a switch that cannot work.
+export const push = {
+  vapidKey: "BL-3IhFO8S2raM9D7eyv3mrI1XEOybkylvaV-tFa3d6YhHJnElCFvvnwoZjjui70rAzZIAylpfhYd50EXPWgKxY"
+};
+
 // Image host. Only the cloud name and the public upload preset live in the page:
 // neither is a secret, and the preset carries the guardrails. The API secret is
 // never here and must never be added.
