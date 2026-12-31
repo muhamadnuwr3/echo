@@ -1,12 +1,16 @@
 // ---------------------------------------------------------------------------
-// Gemini call. Runs in the browser on purpose: the free tier needs no billing
-// account and no server. The key is referrer-restricted to this site, so a
-// stolen copy fails anywhere else. When WASLA grows a backend this moves behind
-// one route and the prompt below stays as it is.
+// Gemini summarisation.
+//
+// The key never lives in this page. The browser calls a small Apps Script web
+// app on the same Google account, which holds the key and forwards the request.
+// A direct-to-Gemini path stays here for a private deployment where a key in the
+// page is acceptable; it is off unless config.js carries a key.
 // ---------------------------------------------------------------------------
 import { gemini } from "./config.js";
 
-export const aiEnabled = Boolean(gemini.apiKey && gemini.apiKey.length > 10);
+const hasEndpoint = Boolean(gemini.endpoint && gemini.endpoint.indexOf("https://") === 0);
+const hasKey = Boolean(gemini.apiKey && gemini.apiKey.length > 10);
+export const aiEnabled = hasEndpoint || hasKey;
 
 const SYSTEM = [
   "أنت محلل نقاشات عربي محترف. بتقرا تعليقات نقاش وترجّع تحليل منظم بصيغة JSON فقط.",
@@ -47,6 +51,65 @@ function buildPrompt({ title, body, comments }) {
   ].filter(Boolean).join("\n");
 }
 
+/* ------------------------------ transports ------------------------------ */
+async function callEndpoint(prompt) {
+  // text/plain keeps this a "simple request" so the browser sends no preflight,
+  // which Apps Script cannot answer.
+  const res = await fetch(gemini.endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify({ token: gemini.token, prompt })
+  });
+  if (!res.ok) throw new Error(`الخدمة ردت ${res.status}`);
+  const data = await res.json();
+  if (data.error) throw new Error(data.error);
+  if (!data.summary) throw new Error("الخدمة رجعت رد فاضي");
+  return data.summary;
+}
+
+async function callDirect(prompt) {
+  const models = [gemini.model, gemini.fallbackModel].filter(Boolean);
+  let lastError = null;
+  for (const model of models) {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gemini.apiKey}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM }] },
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.25,
+            responseMimeType: "application/json",
+            maxOutputTokens: 4096,
+            thinkingConfig: { thinkingBudget: 0 }
+          }
+        })
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const raw = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+      return parseJson(raw);
+    }
+    lastError = `Gemini ${res.status}`;
+    if (res.status !== 503 && res.status !== 429) break;
+  }
+  throw new Error(lastError || "تعذر الوصول للموديل");
+}
+
+function parseJson(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const s = raw.indexOf("{");
+    const t = raw.lastIndexOf("}");
+    return JSON.parse(raw.slice(s, t + 1));
+  }
+}
+
+/* ------------------------------ validation ------------------------------ */
 function clean(list, valid, mapText) {
   return (Array.isArray(list) ? list : [])
     .map((item) => {
@@ -56,56 +119,8 @@ function clean(list, valid, mapText) {
     .filter((item) => item.text && item.commentIds.length > 0);
 }
 
-async function callGemini(model, system, userPrompt) {
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gemini.apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: {
-          temperature: 0.25,
-          responseMimeType: "application/json",
-          maxOutputTokens: 4096,
-          thinkingConfig: { thinkingBudget: 0 }
-        }
-      })
-    }
-  );
-  if (res.status === 503 || res.status === 429) {
-    await new Promise((r) => setTimeout(r, 1800));
-    return callGemini(model, system, userPrompt);
-  }
-  return res;
-}
-
-export async function generateSummary({ title, body, comments }) {
+function normalize(parsed, comments) {
   const valid = new Set(comments.map((c) => c.id));
-  const userPrompt = buildPrompt({ title, body, comments });
-
-  let res = null;
-  let lastError = null;
-  for (const model of [gemini.model, gemini.fallbackModel].filter(Boolean)) {
-    res = await callGemini(model, SYSTEM, userPrompt);
-    if (res.ok) break;
-    lastError = `Gemini ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`;
-    res = null;
-  }
-  if (!res) throw new Error(lastError || "تعذر الوصول لموديل الذكاء الاصطناعي");
-
-  const json = await res.json();
-  const raw = json?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    const start = raw.indexOf("{");
-    const end = raw.lastIndexOf("}");
-    parsed = JSON.parse(raw.slice(start, end + 1));
-  }
-
   const section = (s) => ({
     overview: typeof s?.overview === "string" ? s.overview : "",
     points: clean(s?.points, valid, (p) => (p.text || "").trim())
@@ -134,7 +149,7 @@ export async function generateSummary({ title, body, comments }) {
     agreements: clean(parsed.agreements, valid, (p) => (p.text || "").trim()),
     disagreements: clean(parsed.disagreements, valid, (p) => (p.text || "").trim()),
     topOpinions,
-    model: gemini.model,
+    model: gemini.model || "apps-script",
     generatedAt: Date.now(),
     basedOnCount: comments.length
   };
@@ -142,4 +157,10 @@ export async function generateSummary({ title, body, comments }) {
   const usable = out.fusha.points.length + out.clusters.length + out.agreements.length + out.disagreements.length;
   if (!usable) throw new Error("الملخص رجع فاضي، جرّب تاني");
   return out;
+}
+
+export async function generateSummary({ title, body, comments }) {
+  const prompt = buildPrompt({ title, body, comments });
+  const parsed = hasEndpoint ? await callEndpoint(prompt) : await callDirect(prompt);
+  return normalize(parsed, comments);
 }

@@ -15,6 +15,8 @@ export const firebaseConfig = {
 // deployment, never in a public repo.
 export const gemini = {
   apiKey: "",
+  endpoint: "https://script.google.com/macros/s/AKfycbwinyhOtYIuv-iyndalOzzIC3_4-moj_XsinzyFaJyTgzi05rnoHNueL9kvPYr4TAL4bw/exec",
+  token: "echo_KIWyKoG-pzR8wrl3dvV0wGCi7xS_IY7Y",
   model: "gemini-3.1-flash-lite",
   fallbackModel: "gemini-3.5-flash"
 };
