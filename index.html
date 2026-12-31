@@ -533,6 +533,9 @@
   .tr-box{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px;margin:0 0 12px}
   .tr-box .h{font-size:11.5px;color:var(--muted-2);margin-bottom:6px}
   .tr-box .t{font-size:14.5px;line-height:1.85;white-space:pre-wrap}
+  /* a sent message's mark: one tick, or two once the other side has seen it */
+  .msg-tick{font-size:11px;letter-spacing:-1px;margin-left:6px;opacity:.65}
+  .msg-tick.seen{opacity:1;color:#8ef0b6}
   /* an in-app message instead of a browser dialog */
   .app-toast{position:fixed;left:12px;right:12px;bottom:16px;z-index:80;background:var(--surface-3);color:var(--ink);
     border:1px solid var(--line);border-radius:14px;padding:12px 14px;font-size:13.5px;line-height:1.7;

@@ -186,6 +186,22 @@ export function watchChats(uid, cb) {
   });
 }
 
+// One chat, live. The read receipts ride on this document, so the sender sees
+// the other side's stamp move without reloading anything.
+export function watchChat(cid, cb) {
+  return onSnapshot(doc(db, "chats", cid),
+    (s) => cb(s.exists() ? { id: s.id, ...s.data() } : null),
+    () => cb(null));
+}
+
+// My own read position in this chat, and only mine: the rules refuse a write
+// that would move the other member's stamp.
+export async function markChatReadTo(cid, uid) {
+  try {
+    await updateDoc(doc(db, "chats", cid), { [`readAt.${uid}`]: serverTimestamp() });
+  } catch (e) { /* a receipt is never worth an error on screen */ }
+}
+
 export function watchMessages(cid, cb) {
   const q = query(collection(db, "chats", cid, "messages"), orderBy("createdAt", "asc"), limit(100));
   return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
@@ -956,8 +972,10 @@ export async function refreshVerification() {
 // their own profile, settings, sessions, saved discussions, notifications,
 // votes and blocks, then removes the login itself. Discussions and comments
 // stay, without a name, because they are already part of someone else's
-// conversation. Every step is best-effort and independent, so one stubborn
-// document cannot leave the account half gone.
+// conversation. The clearing steps are best-effort and independent, so one
+// stubborn document cannot leave the account half gone - with one exception:
+// the profile. If the profile survives, the login is not touched, because a
+// deleted login with a public profile is the worst of both.
 */
 export async function deleteAccountData(uid, handle) {
   const tried = [];
@@ -1008,6 +1026,23 @@ export async function deleteAccountData(uid, handle) {
   } catch (e) { console.warn("comments not reachable for the name sweep", e && e.code); }
 
   await nuke("profile", doc(db, "users", uid));
+
+  // The profile is the one document that has to be gone before the login is.
+  // It is read back rather than trusted: a refused delete, a dropped request or
+  // a timeout would otherwise leave the login removed and the profile still on
+  // the site. Unreadable counts as still there, because the safe answer is to
+  // stop and let the person try again.
+  let profileGone = false;
+  try {
+    profileGone = !(await getDoc(doc(db, "users", uid))).exists();
+  } catch (e) {
+    console.warn("could not confirm the profile is gone", e && e.code);
+  }
+  if (!profileGone) {
+    const err = new Error("بروفايلك لسه موجود على الموقع، فما مسحناش الدخول. جرّب الحذف تاني بعد شوية.");
+    err.code = "profile/still-there";
+    throw err;
+  }
   for (const sub of ["sessions", "prefs", "media", "following", "followers"]) {
     await nukeCollection(sub, collection(db, "users", uid, sub));
   }
