@@ -162,6 +162,29 @@
   .tab{border:0;background:none;padding:6px 15px;border-radius:999px;font-size:12.5px;color:var(--muted);font-weight:600}
   .tab.active{background:var(--surface);color:var(--accent);box-shadow:0 1px 3px rgba(16,24,40,.12)}
   .sum-overview{margin:0 0 10px;font-size:13.5px;color:var(--ink)}
+  .sum-share{display:flex;align-items:center;justify-content:center;gap:8px;margin:10px 0 12px;font-size:13.5px}
+  .sum-share svg{flex:0 0 auto}
+  /* the question of the day, at the top of the feed */
+  .daily-card{
+    margin:12px 0 14px;padding:16px 16px 14px;border-radius:18px;
+    background:linear-gradient(160deg,rgba(168,85,247,.20),rgba(224,57,155,.10)),var(--surface);
+    border:1px solid rgba(168,85,247,.38);box-shadow:var(--shadow-2);
+  }
+  .daily-label{font-size:11.5px;font-weight:700;color:var(--accent-2);margin-bottom:7px}
+  .daily-q{font-size:17.5px;font-weight:700;line-height:1.65;color:var(--ink);margin-bottom:9px}
+  .daily-meta{font-size:12px;color:var(--muted);margin-bottom:12px}
+  .daily-card .btn{width:100%;margin:0}
+  /* the one-time ask for notification permission, after a first comment or post */
+  .push-prompt{
+    position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:60;
+    background:var(--surface);border:1px solid var(--line-strong);border-radius:16px;
+    padding:14px;box-shadow:var(--shadow-2);
+  }
+  .push-prompt[hidden]{display:none}
+  .push-prompt .pp-title{font-size:14.5px;font-weight:700;margin-bottom:4px}
+  .push-prompt .pp-sub{font-size:12.5px;color:var(--muted);line-height:1.65}
+  .push-prompt .pp-actions{display:flex;gap:8px;margin-top:12px}
+  .push-prompt .pp-actions .btn,.push-prompt .pp-actions .btn-ghost{flex:1;margin:0}
 
   .sec{margin-top:12px}
   .sec-head{display:flex;align-items:center;gap:7px;margin-bottom:7px}
@@ -1149,6 +1172,17 @@
   <div class="sheet-inner">
     <div id="source-sheet-body"></div>
     <button class="sheet-close" id="source-sheet-close" type="button">تمام</button>
+  </div>
+</div>
+
+<div class="push-prompt" id="push-prompt" hidden>
+  <div>
+    <div class="pp-title">عايز يوصلك تنبيه؟</div>
+    <div class="pp-sub">لما حد يرد على نقاشك، أو يعلّق عليه، أو يبعتلك رسالة، حتى لو الموقع مقفول. تقدر تقفلها في أي وقت من الإعدادات.</div>
+  </div>
+  <div class="pp-actions">
+    <button class="btn" id="pp-yes" type="button">شغّل التنبيهات</button>
+    <button class="btn-ghost" id="pp-no" type="button">مش دلوقتي</button>
   </div>
 </div>
 

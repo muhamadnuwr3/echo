@@ -22,7 +22,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
 
-const app = initializeApp(firebaseConfig);
+export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app);
 
@@ -74,7 +74,7 @@ export function watchDiscussions(cb) {
   );
 }
 
-export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null, video = null, voice = null }) {
+export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null, video = null, voice = null, dailyKey = null }) {
   const u = auth.currentUser;
   const ref = doc(collection(db, "posts"));
   const batch = writeBatch(db);
@@ -93,7 +93,10 @@ export async function createDiscussion({ title, body, communityId, kind = "discu
     visibility: "public",
     ...(poll && poll.length ? { poll: { options: poll } } : {}),
     ...(video && video.id ? { video: { id: video.id, url: video.url } } : {}),
-    ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {})
+    ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {}),
+    // Which day's question this discussion answers, when it came from the card
+    // on the feed. Absent on every other discussion.
+    ...(dailyKey ? { dailyKey } : {})
   });
   await batch.commit();
   return ref.id;
