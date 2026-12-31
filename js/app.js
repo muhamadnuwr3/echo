@@ -9,9 +9,10 @@ import {
   notify, watchNotifications, markNotificationRead, markAllNotificationsRead, deleteNotification,
   watchCommunities, watchCommunity, watchCommunityMembers, watchCommunityPosts,
   createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
-  chatIdFor, watchChats, watchMessages, sendMessage, markChatRead,
+  chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
   blockUser, unblockUser, watchBlocked, fileReport,
-  watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport
+  watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
+  watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion } from "./ai.js";
 import * as storage from "./storage.js";
@@ -28,6 +29,17 @@ function on(target, event, fn, opts) {
   return node;
 }
 
+// Any stored image resolves through the adapter, whichever backend it lives on.
+function imageEl(descriptor, cls) {
+  const img = document.createElement("img");
+  img.className = cls || "";
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.alt = "";
+  storage.read(descriptor).then((src) => { if (src) img.src = src; }).catch(() => {});
+  return img;
+}
+
 const el = (tag, cls, text) => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -41,7 +53,10 @@ const ICON = {
   reply: '<path d="M9 17H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2"/><path d="M13 21l4-4-4-4"/><path d="M7 13h10"/>',
   source: '<path d="M9 18l6-6-6-6"/>',
   chat: '<path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.9-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4z"/>',
-  people: '<path d="M17 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3.5"/><path d="M22 20v-2a4 4 0 0 0-3-3.9"/>'
+  people: '<path d="M17 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3.5"/><path d="M22 20v-2a4 4 0 0 0-3-3.9"/>',
+  bookmark: '<path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+  bookmarkFilled: '<path fill="currentColor" d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+  poll: '<path d="M6 20V10"/><path d="M12 20V4"/><path d="M18 20v-7"/>'
 };
 
 const MIN_COMMENTS_FOR_SUMMARY = 3;
@@ -63,7 +78,9 @@ const state = {
   dms: [], dmUnsubs: [], chatOther: null, messages: [], msgUnsub: null,
   blocked: new Set(), blockedUnsub: null, reportTarget: null,
   suspended: null, suspUnsub: null, reports: [], modUnsub: null, isOwner: false,
-  askAnswer: null, askBusy: false, askError: ""
+  askAnswer: null, askBusy: false, askError: "",
+  bookmarks: new Set(), savedPosts: [], votes: [], voteUnsub: null,
+  prefs: {}, savedBack: "feed"
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -544,14 +561,27 @@ function renderChat() {
   if (!state.messages.length) {
     box.append(el("div", "empty", "لسه مفيش رسائل في المحادثة دي. اكتب أول واحدة."));
   }
-  state.messages.forEach((m) => {
-    const mine = m.senderId === state.user?.uid;
-    const b = el("div", "msg" + (mine ? " me" : ""));
-    b.append(document.createTextNode(m.text || ""));
-    const t = el("div", "msg-time", timeAgo(m.createdAt));
-    b.append(t);
-    box.append(b);
-  });
+  state.messages
+    .filter((m) => !(m.deletedFor || []).includes(state.user?.uid))
+    .forEach((m) => {
+      const mine = m.senderId === state.user?.uid;
+      const b = el("div", "msg" + (mine ? " me" : ""));
+      if (m.image) {
+        const img = imageEl(m.image, "msg-img");
+        img.addEventListener("click", () => storage.read(m.image).then((src) => { if (src) window.open(src, "_blank"); }));
+        b.append(img);
+      }
+      if (m.text) b.append(document.createTextNode(m.text));
+      b.append(el("div", "msg-time", timeAgo(m.createdAt)));
+      const del = el("button", "msg-del", "مسح من عندي");
+      del.type = "button";
+      del.addEventListener("click", async () => {
+        try { await deleteMessageForMe(state.chatId, m.id, state.user.uid); }
+        catch (ex) { alert(ex?.message || "مش عارف أمسح"); }
+      });
+      b.append(del);
+      box.append(b);
+    });
   const blocked = state.blocked.has(state.chatOther);
   const note = $("#chat-note");
   note.hidden = !blocked;
@@ -609,18 +639,45 @@ on("#chat-back", "click", () => {
   state.chatOther = null;
   openDms();
 });
+on("#msg-image", "change", async (e) => {
+  const file = e.target.files?.[0];
+  const box = $("#msg-preview");
+  state.msgImage = null;
+  box.hidden = true; box.innerHTML = "";
+  if (!file) return;
+  try {
+    const res = await storage.preview(file, "chat");
+    if (!res.dataUrl || res.bytes > storage.LIMITS.chat.maxBytes) {
+      alert(`الصورة كبيرة أوي. الحد ${storage.LIMITS.chat.label}.`);
+      return;
+    }
+    const img = document.createElement("img");
+    img.src = res.dataUrl;
+    box.append(img); box.hidden = false;
+    state.msgImage = file;
+  } catch {
+    alert("مش عارف أقرا الصورة دي.");
+  }
+});
+
 on("#msg-form", "submit", async (e) => {
   e.preventDefault();
   const input = $("#msg-input");
   const text = input.value.trim();
-  if (!text || !state.chatId || !state.chatOther) return;
+  if ((!text && !state.msgImage) || !state.chatId || !state.chatOther) return;
   input.value = "";
   $("#msg-submit").disabled = true;
+  const picked = state.msgImage;
+  state.msgImage = null;
+  $("#msg-preview").hidden = true;
+  $("#msg-preview").innerHTML = "";
+  $("#msg-image").value = "";
   try {
+    const image = picked ? await storage.put(state.user.uid, "chat", picked) : null;
     await sendMessage(state.chatId, state.chatOther, text, {
       [state.user.uid]: state.user.displayName || "مستخدم",
       [state.chatOther]: otherName(state.chatOther)
-    });
+    }, image);
   } catch (ex) {
     input.value = text;
     alert(ex?.message === "Missing or insufficient permissions."
@@ -847,7 +904,8 @@ on("#ask-form", "submit", async (e) => {
 
 function show(screen) {
   state.screen = screen;
-  ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+  ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation",
+   "explore", "saved", "settings"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -856,6 +914,7 @@ function show(screen) {
 
 function stopWatching() {
   if (state.notifUnsub) { state.notifUnsub(); state.notifUnsub = null; }
+  if (state.voteUnsub) { try { state.voteUnsub(); } catch {} state.voteUnsub = null; }
   state.unsubs.forEach((u) => { try { u(); } catch {} });
   state.unsubs = [];
 }
@@ -979,6 +1038,8 @@ function renderFeed() {
     if (d.body) card.append(el("div", "post-preview", d.body));
     const meta = el("div", "post-meta");
     meta.append(postLikeButton(d));
+    if (d.kind === "poll") meta.append(el("span", "comm-chip", "استطلاع"));
+    if (!state.signedOut) meta.append(bookmarkButton(d));
     meta.append(el("span", null, "·"));
     meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
     meta.append(el("span", null, "·"));
@@ -991,6 +1052,9 @@ function renderFeed() {
 
 function openComposer(communityId) {
   $("#new-form").reset();
+  state.pollMode = false;
+  $("#poll-fields").hidden = true;
+  $("#poll-toggle").setAttribute("aria-pressed", "false");
   state.postCommunity = communityId || null;
   $("#new-modal").hidden = false;
   $("#new-title").focus();
@@ -1018,9 +1082,19 @@ on("#new-form", "submit", async (e) => {
   const title = $("#new-title").value.trim();
   const body = $("#new-body").value.trim();
   if (!title) return;
+  const poll = state.pollMode
+    ? [1, 2, 3, 4].map((i) => $("#poll-o" + i).value.trim()).filter(Boolean)
+    : null;
+  if (state.pollMode && poll.length < 2) {
+    alert("الاستطلاع محتاج اختيارين على الأقل.");
+    return;
+  }
   $("#new-submit").disabled = true;
   try {
-    const id = await createDiscussion({ title, body, communityId: state.postCommunity });
+    const id = await createDiscussion({
+      title, body, communityId: state.postCommunity,
+      kind: state.pollMode ? "poll" : "discussion", poll
+    });
     $("#new-modal").hidden = true;
     openPost(id);
   } catch (ex) {
@@ -1046,6 +1120,7 @@ function openPost(postId) {
   state.postId = postId;
   state.post = null; state.comments = []; state.summary = null;
   state.replyTo = null; state.highlight = new Set();
+  watchVotesFor(postId);
   state.askAnswer = null; state.askBusy = false; state.askError = "";
   const ap = $("#ask-panel"); if (ap) ap.innerHTML = "";
   show("post");
@@ -1108,6 +1183,12 @@ function renderStats() {
     s.append(b, el("span", null, label));
     return s;
   };
+  const tools = $("#post-tools");
+  if (tools) {
+    tools.innerHTML = "";
+    if (state.post && !state.signedOut) tools.append(bookmarkButton(state.post));
+  }
+  if (state.post && state.post.kind === "poll") renderPoll();
   box.append(mk(ICON.chat, state.comments.length, "تعليق"));
   box.append(mk(ICON.people, participantCount(), "مشارك"));
   if (state.post) box.append(postLikeButton(state.post));
@@ -1326,9 +1407,42 @@ function renderSummary() {
     panel.append(section("repeat", "نقاط من الملخص", active.points.map((p) => pointRow(p)), active.points.length));
   }
 
+  // Questions people asked that nobody answered. Shown only once a discussion
+  // has the minimum the spec asks for, three comments from two different people,
+  // and every question carries the comment that asked it.
+  const canShowQuestions = (s.basedOnCount || 0) >= 3 && (s.basedOnPeople || 0) >= 2;
+  if (canShowQuestions && s.openQuestions?.length) {
+    panel.append(section("question", "أسئلة محدش رد عليها",
+      s.openQuestions.map((q) => pointRow(q, "question")), s.openQuestions.length));
+  }
+
   if (count > (s.basedOnCount || 0)) {
     panel.append(el("div", "sum-stale", `في ${count - (s.basedOnCount || 0)} تعليق جديد، الملخص بيتحدّث لوحده خلال لحظات.`));
   }
+
+  // What this panel is, and what it is not. Nobody should read a machine summary
+  // as a verdict on the discussion, so the limits are said out loud, with the
+  // time it was last built and a way to report it.
+  const foot = el("div", "sum-foot");
+  foot.append(el("div", "sum-limits",
+    "ده ملخص آلي مبني على كلام الناس في النقاش ده بس، مش حكم على النقاش ولا رأي الموقع. " +
+    "الأرقام بتتحسب من التعليقات نفسها، وأي نقطة تقدر تراجع مصادرها."));
+  if (s.generatedAt) {
+    const mins = Math.max(0, Math.round((Date.now() - s.generatedAt) / 60000));
+    const when = new Date(s.generatedAt);
+    const hh = String(when.getHours()).padStart(2, "0");
+    const mm = String(when.getMinutes()).padStart(2, "0");
+    const age = mins < 1 ? "دلوقتي" : mins < 60 ? `قبل ${mins} دقيقة` : `قبل ${Math.round(mins / 60)} ساعة`;
+    foot.append(el("div", "sum-updated", `آخر تحديث للملخص: ${age} · الساعة ${hh}:${mm}`));
+  }
+  const rep = el("button", "report-link", "الملخص مش دقيق؟ بلّغنا");
+  rep.type = "button";
+  rep.addEventListener("click", () => openReport({
+    targetType: "summary", targetId: state.postId, targetOwnerId: null,
+    label: "إبلاغ عن ملخص مش دقيق في النقاش: " + (state.post?.title || "")
+  }));
+  foot.append(rep);
+  panel.append(foot);
 }
 
 /* ----- comments ----- */
@@ -1550,9 +1664,12 @@ async function maybeRefresh() {
   // One model call is the expensive thing here, so a large discussion waits for
   // two new comments before paying for another summary, and nothing regenerates
   // more than once a minute.
+  // A discussion that lost comments needs a fresh summary too, otherwise the
+  // panel keeps describing a discussion that no longer exists.
   const fresh = count - based;
-  const needed = count >= 12 ? 2 : 1;
-  if (fresh < needed) return;
+  if (fresh === 0) return;
+  const needed = fresh < 0 ? 0 : (count >= 12 ? 2 : 1);
+  if (fresh > 0 && fresh < needed) return;
   const age = Date.now() - (s?.generatedAt || 0);
   if (age < 60000) {
     clearTimeout(retryTimer);
@@ -1696,11 +1813,15 @@ function renderProfile() {
 
   const action = $("#profile-action");
   action.hidden = missing;
+  const settingsBtn = $("#profile-settings");
+  if (settingsBtn) settingsBtn.hidden = !(isMe && state.user);
   if (!state.user) {
     action.textContent = "سجّل دخولك عشان تتابع";
     action.className = "btn";
     action.onclick = () => show("auth");
   } else if (isMe) {
+    const sb = $("#profile-settings");
+    if (sb) sb.hidden = false;
     action.textContent = "تعديل الحساب";
     action.className = "btn ghost";
     action.onclick = openEdit;
@@ -1957,6 +2078,20 @@ watchAuth((user) => {
   watchMyNotifications();
   renderBell();
   state.unsubs.push(watchCommunities((rows) => { state.communities = rows; if (state.screen === "communities") renderCommunities(); }));
+  if (user) {
+    state.unsubs.push(watchBookmarks(user.uid, (rows) => {
+      state.bookmarks = new Set(rows.map((r) => r.id));
+      if (state.screen === "saved") renderSaved();
+    }));
+    state.unsubs.push(watchPrefs(user.uid, (p) => {
+      state.prefs = p || {};
+      applyPrefs();
+      if (state.screen === "settings") renderSettings();
+    }));
+  } else {
+    state.bookmarks = new Set();
+    state.prefs = {};
+  }
   state.unsubs.push(watchUsers((map) => {
     state.users = map;
     renderFeed();
@@ -1975,3 +2110,325 @@ watchAuth((user) => {
   }
   renderSuspension();
 });
+
+/* ======================= stage C: saved discussions and polls ============= */
+function bookmarkButton(post) {
+  const on = state.bookmarks.has(post.id);
+  const b = el("button", "bookmark-btn" + (on ? " on" : ""));
+  b.type = "button";
+  b.innerHTML = SVG(on ? ICON.bookmarkFilled : ICON.bookmark, 15);
+  b.setAttribute("aria-pressed", on ? "true" : "false");
+  b.setAttribute("aria-label", on ? "شيل النقاش من المحفوظات" : "احفظ النقاش في المحفوظات");
+  b.title = on ? "شيل من المحفوظات" : "احفظ";
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (state.signedOut) { show("auth"); return; }
+    b.disabled = true;
+    const next = !state.bookmarks.has(post.id);
+    try {
+      await setBookmark(post.id, next);
+      if (next) state.bookmarks.add(post.id); else state.bookmarks.delete(post.id);
+      b.classList.toggle("on", next);
+      b.innerHTML = SVG(next ? ICON.bookmarkFilled : ICON.bookmark, 15);
+      b.setAttribute("aria-pressed", next ? "true" : "false");
+      b.setAttribute("aria-label", next ? "شيل النقاش من المحفوظات" : "احفظ النقاش في المحفوظات");
+      if (state.screen === "saved") openSaved();
+    } catch (ex) {
+      alert(ex?.message || "مش عارف أحفظ دلوقتي");
+    } finally { b.disabled = false; }
+  });
+  return b;
+}
+
+function pollView(post) {
+  const box = el("div", "poll-box");
+  const opts = (post.poll && post.poll.options) || [];
+  const counts = new Array(opts.length).fill(0);
+  state.votes.forEach((v) => {
+    const i = Number(v.optionIndex);
+    if (Number.isInteger(i) && i >= 0 && i < counts.length) counts[i]++;
+  });
+  const total = counts.reduce((a, b) => a + b, 0);
+  const mine = state.user ? state.votes.find((v) => v.uid === state.user.uid) : null;
+  box.append(el("div", "poll-title", "استطلاع رأي · صوت واحد لكل واحد، وتقدر تغيّره"));
+  opts.forEach((text, i) => {
+    const pct = total ? Math.round((counts[i] / total) * 100) : 0;
+    const row = el("button", "poll-opt" + (mine && Number(mine.optionIndex) === i ? " mine" : ""));
+    row.type = "button";
+    row.setAttribute("aria-label", `${text}: ${counts[i]} صوت، ${pct}%`);
+    row.append(el("span", "poll-bar"));
+    row.lastChild.style.width = pct + "%";
+    row.append(el("span", "poll-label", text));
+    row.append(el("span", "poll-num", `${counts[i]} · ${pct}%`));
+    row.addEventListener("click", async () => {
+      if (state.signedOut) { show("auth"); return; }
+      if (state.suspended) return;
+      row.disabled = true;
+      try { await castVote(post.id, i); } catch (ex) { alert(ex?.message || "الصوت مامشيش"); }
+      finally { row.disabled = false; }
+    });
+    box.append(row);
+  });
+  box.append(el("div", "poll-note",
+    `مجموع اللي صوّتوا: ${total}. النتيجة دي بتعبّر عن المشاركين بس، مش حكم على الصح والغلط.`));
+  return box;
+}
+
+function renderPoll() {
+  const box = $("#poll-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || p.kind !== "poll" || !p.poll || !(p.poll.options || []).length) { box.hidden = true; return; }
+  box.hidden = false;
+  box.append(pollView(p));
+  // the options are drawn as a plain block, so the box itself carries no border
+  box.className = "poll-host";
+}
+
+function openSaved() {
+  if (state.screen && state.screen !== "saved") state.savedBack = state.screen;
+  show("saved");
+  renderSaved();
+  fetchPostsByIds([...state.bookmarks]).then((rows) => { state.savedPosts = rows; if (state.screen === "saved") renderSaved(); });
+}
+
+function renderSaved() {
+  const list = $("#saved-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.user) { list.append(el("div", "empty", "سجّل دخولك عشان تحفظ نقاشات.")); return; }
+  const rows = state.savedPosts.filter((p) => state.bookmarks.has(p.id));
+  if (!rows.length) {
+    list.append(el("div", "empty", "لسه مفيش حاجة محفوظة. دوس علامة الحفظ في أي نقاش."));
+    return;
+  }
+  rows.forEach((d) => {
+    const card = el("div", "post-card");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    card.append(el("div", "post-title", d.title || ""));
+    if (d.body) card.append(el("div", "post-preview", d.body));
+    const meta = el("div", "post-meta");
+    meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
+    meta.append(el("span", null, "·"));
+    meta.append(el("span", null, timeAgo(d.lastActivityAt)));
+    meta.append(bookmarkButton(d));
+    card.append(meta);
+    card.addEventListener("click", () => openPost(d.id));
+    list.append(card);
+  });
+}
+
+/* ======================= stage D: explore ================================ */
+const STOP_AR = new Set(["هل", "في", "من", "على", "عن", "إيه", "ايه", "ولا", "أو", "او", "مع", "بس",
+  "اللي", "التي", "الذي", "ده", "دي", "هو", "هي", "كل", "بعد", "قبل", "لحد", "إلى", "الى", "ما", "لا",
+  "نعم", "أنا", "انا", "إحنا", "احنا", "هت", "كان", "كانت", "يكون", "مش", "أكتر", "اكتر", "أول", "اول"]);
+
+function openExplore() {
+  show("explore");
+  renderExplore();
+}
+
+function renderExplore() {
+  const box = $("#explore-body");
+  if (!box) return;
+  box.innerHTML = "";
+  const posts = state.discussions.filter((d) => !d.hidden);
+  const head = (t) => box.append(el("div", "explore-h", t));
+
+  head("الأكتر نقاشاً");
+  const most = [...posts].sort((a, b) => (b.commentCount || 0) - (a.commentCount || 0)).slice(0, 5);
+  if (!most.length) box.append(el("div", "empty", "لسه مفيش نقاشات."));
+  most.forEach((d) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, d.title || ""));
+    row.append(el("span", "num", `${d.commentCount || 0} تعليق`));
+    row.addEventListener("click", () => openPost(d.id));
+    box.append(row);
+  });
+
+  head("الأكتر إعجاباً");
+  const loved = [...posts].sort((a, b) => (b.likeCount || 0) - (a.likeCount || 0)).slice(0, 5);
+  if (!loved.length || !loved[0].likeCount) box.append(el("div", "empty", "لسه محدش عمل إعجاب."));
+  else loved.forEach((d) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, d.title || ""));
+    row.append(el("span", "num", `${d.likeCount || 0} إعجاب`));
+    row.addEventListener("click", () => openPost(d.id));
+    box.append(row);
+  });
+
+  head("مواضيع بتتكرر");
+  const counts = new Map();
+  posts.forEach((d) => {
+    String(d.title || "").split(/[\s،,.؟!?:؛()"']+/).forEach((w) => {
+      const t = w.replace(/^(ال|و|ب|ل|ف)/, "").trim();
+      if (t.length < 3 || STOP_AR.has(w) || STOP_AR.has(t)) return;
+      counts.set(t, (counts.get(t) || 0) + 1);
+    });
+  });
+  const topics = [...counts.entries()].filter(([, n]) => n > 1).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  if (!topics.length) box.append(el("div", "empty", "لسه مفيش مواضيع متكررة."));
+  else {
+    const wrap = el("div", null);
+    topics.forEach(([t, n]) => {
+      const chip = el("button", "topic-chip", `${t} · ${n}`);
+      chip.type = "button";
+      chip.setAttribute("aria-label", `ابحث عن ${t}`);
+      chip.addEventListener("click", () => {
+        const input = $("#search-input");
+        openSearch("explore");
+        input.value = t;
+        $("#search-clear").hidden = false;
+        renderSearch();
+      });
+      wrap.append(chip);
+    });
+    box.append(wrap);
+  }
+
+  head("مجتمعات ممكن تعجبك");
+  const comms = [...state.communities].sort((a, b) => (b.memberCount || 0) - (a.memberCount || 0)).slice(0, 5);
+  if (!comms.length) box.append(el("div", "empty", "لسه مفيش مجتمعات."));
+  comms.forEach((c) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, c.name || ""));
+    row.append(el("span", "num", `${c.memberCount || 0} عضو`));
+    row.addEventListener("click", () => openCommunity(c.id));
+    box.append(row);
+  });
+
+  head("ناس بتكتب كتير");
+  const byAuthor = new Map();
+  posts.forEach((d) => { if (d.authorId) byAuthor.set(d.authorId, (byAuthor.get(d.authorId) || 0) + 1); });
+  const people = [...byAuthor.entries()]
+    .filter(([uid]) => uid !== state.user?.uid)
+    .sort((a, b) => b[1] - a[1]).slice(0, 5);
+  if (!people.length) box.append(el("div", "empty", "لسه مفيش حد كتب."));
+  people.forEach(([uid, n]) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, state.users[uid]?.displayName || "مستخدم"));
+    row.append(el("span", "num", `${n} نقاش`));
+    row.addEventListener("click", () => openProfile(uid));
+    box.append(row);
+  });
+}
+
+/* ======================= stage E: settings =============================== */
+function applyPrefs() {
+  const p = state.prefs || {};
+  const scale = Number(p.textScale) || 1;
+  document.documentElement.style.setProperty("--ui-scale", String(scale));
+  document.body.style.zoom = String(scale);
+  document.body.classList.toggle("no-motion", p.motion === false);
+  if (p.dialect === "fusha" || p.dialect === "egyptian") state.tab = p.dialect;
+  if (p.dialect && state.summary) renderSummary();
+}
+
+function openSettings() {
+  if (!state.user) { show("auth"); return; }
+  show("settings");
+  renderSettings();
+}
+
+function renderSettings() {
+  const box = $("#settings-body");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.prefs || {};
+  const row = (label, hint, control) => {
+    const r = el("div", "set-row");
+    const left = el("div", null);
+    left.append(el("div", "lbl", label));
+    if (hint) left.append(el("div", "hint", hint));
+    r.append(left, control);
+    box.append(r);
+    return r;
+  };
+  const save = async (patch) => {
+    state.prefs = { ...state.prefs, ...patch };
+    applyPrefs();
+    try { await savePrefs(state.user.uid, patch); } catch (ex) { console.error(ex); }
+  };
+
+  const dsel = el("select");
+  dsel.setAttribute("aria-label", "لهجة الملخص");
+  [["egyptian", "عامية مصرية"], ["fusha", "فصحى"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; dsel.append(o);
+  });
+  dsel.value = p.dialect || state.tab || "egyptian";
+  dsel.addEventListener("change", () => save({ dialect: dsel.value }));
+  row("لهجة الملخص", "الملخص بيتكتب باللهجة اللي تختارها.", dsel);
+
+  const tsel = el("select");
+  tsel.setAttribute("aria-label", "حجم الخط");
+  [["1", "عادي"], ["1.15", "كبير"], ["1.3", "أكبر"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; tsel.append(o);
+  });
+  tsel.value = String(p.textScale || 1);
+  tsel.addEventListener("change", () => save({ textScale: Number(tsel.value) }));
+  row("حجم الخط", "بيكبّر كل حاجة في الموقع، مش النص بس.", tsel);
+
+  const msel = el("select");
+  msel.setAttribute("aria-label", "الحركة");
+  [["1", "عادية"], ["0", "بدون حركة"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; msel.append(o);
+  });
+  msel.value = p.motion === false ? "0" : "1";
+  msel.addEventListener("change", () => save({ motion: msel.value === "1" }));
+  row("الحركة والانتقالات", "لو الحركة بتتعبك، اختار بدون حركة.", msel);
+
+  const nsel = el("select");
+  nsel.setAttribute("aria-label", "التنبيهات");
+  [["1", "مفتوحة"], ["0", "مقفولة"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; nsel.append(o);
+  });
+  nsel.value = p.notifications === false ? "0" : "1";
+  nsel.addEventListener("change", () => save({ notifications: nsel.value === "1" }));
+  row("التنبيهات", "لما حد يعلّق أو يعمل لايك أو يتابعك.", nsel);
+
+  const nameRow = el("div", "set-row");
+  const nl = el("div", null);
+  nl.append(el("div", "lbl", state.user.displayName || "من غير اسم"));
+  nl.append(el("div", "hint", "الاسم والصورة والباسورد في تعديل الحساب."));
+  const nb = el("button", "btn ghost", "تعديل الحساب");
+  nb.type = "button";
+  nb.addEventListener("click", () => openEdit());
+  nameRow.append(nl, nb);
+  box.append(nameRow);
+
+  const out = el("button", "btn ghost", "تسجيل الخروج");
+  out.type = "button";
+  out.addEventListener("click", () => signOutUser());
+  box.append(out);
+  box.append(el("div", "poll-note",
+    "الإعدادات بتتحفظ على حسابك، ومحدش غيرك بيشوفها."));
+}
+
+on("#nav-explore", "click", () => openExplore());
+on("#nav-saved", "click", () => openSaved());
+on("#explore-back", "click", () => show("feed"));
+on("#saved-back", "click", () => show(state.savedBack || "feed"));
+on("#settings-back", "click", () => { const back = state.profileUid ? "profile" : "feed"; show(back); if (back === "profile") renderProfile(); });
+on("#profile-settings", "click", () => openSettings());
+on("#poll-toggle", "click", () => {
+  state.pollMode = !state.pollMode;
+  $("#poll-fields").hidden = !state.pollMode;
+  $("#poll-toggle").setAttribute("aria-pressed", state.pollMode ? "true" : "false");
+});
+
+// The votes on the discussion that is open. One listener, replaced each time a
+// discussion is opened, so a poll's tally is always the live one.
+function watchVotesFor(postId) {
+  if (state.voteUnsub) { try { state.voteUnsub(); } catch {} state.voteUnsub = null; }
+  state.votes = [];
+  state.voteUnsub = watchVotes(postId, (rows) => {
+    state.votes = rows;
+    if (state.screen === "post" && state.postId === postId) renderPoll();
+  });
+}
