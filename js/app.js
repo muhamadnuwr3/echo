@@ -3065,16 +3065,28 @@ function fillPushRow(rowEl, p) {
   left.append(el("div", "lbl", "تنبيهات الموبايل"));
   rowEl.append(left);
 
+  // The state is said in words, on its own line, and it is the state of THIS
+  // device: a switch that only reflects a stored preference can read "on" while
+  // nothing can actually arrive.
+  const stateLine = (text, tone) => {
+    left.append(el("div", "push-state" + (tone ? " " + tone : ""), text));
+  };
+
   if (!st.supported) {
+    stateLine("مش مدعومة في المتصفح ده", "off");
     left.append(el("div", "hint", "المتصفح ده مش بيدعم تنبيهات الموبايل."));
     return;
   }
   if (st.permission === "denied") {
-    left.append(el("div", "hint", "التنبيهات مرفوضة من إعدادات المتصفح. اسمح بيها من إعدادات الموقع في المتصفح، وبعدين ارجع هنا."));
+    stateLine("مرفوضة من المتصفح", "off");
+    left.append(el("div", "hint", "المتصفح رافض التنبيهات للموقع ده، فمفيش تنبيه هيوصل. اسمح بيها من إعدادات الموقع في المتصفح، وبعدين ارجع هنا."));
     return;
   }
-  left.append(el("div", "hint", "لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول. لكل جهاز على حدة."));
   const on = Boolean(state.prefs.push) && st.permission === "granted";
+  stateLine(on ? "مفتوحة على الجهاز ده" : "مقفولة على الجهاز ده", on ? "on" : "off");
+  left.append(el("div", "hint", on
+    ? "هيوصلك تنبيه لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول. لكل جهاز على حدة."
+    : "لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول. لكل جهاز على حدة."));
   const b = el("button", "btn ghost", on ? "اقفلها على الجهاز ده" : "شغّلها");
   b.type = "button";
   b.addEventListener("click", async () => {
@@ -3159,7 +3171,10 @@ function renderSettings() {
   });
   nsel.value = p.notifications === false ? "0" : "1";
   nsel.addEventListener("change", () => save({ notifications: nsel.value === "1" }));
-  row("التنبيهات", "لما حد يعلّق أو يعمل لايك أو يتابعك.", nsel);
+  // Named for where it lives. It used to say just «التنبيهات», which read like
+  // the phone notifications below it, and a person could believe their phone was
+  // set up when only the in-app bell was on.
+  row("تنبيهات جوّه الموقع", "الجرس والتنبيهات اللي بتظهر والموقع مفتوح. مش بتنفع لما الموقع مقفول.", nsel);
 
   const ssel = el("select");
   ssel.setAttribute("aria-label", "صوت التنبيه");
