@@ -10,6 +10,7 @@ import {
   watchCommunities, watchCommunity, watchCommunityMembers, watchCommunityPosts,
   createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
   chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
+  watchChat, markChatReadTo,
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
   setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
@@ -89,6 +90,7 @@ const state = {
   editPhoto: null, editCover: null, punsubs: [],
   notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
   soundOn: true, seenNotifs: new Set(), notifBase: false, lastUnreadMsgs: null,
+  chatMeta: null, chatMetaUnsub: null, readMarked: {},
   searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
   communities: [], communityId: null, community: null, communityPosts: [], communityMembers: [],
   communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed",
@@ -600,6 +602,8 @@ function stopDmWatching() {
 }
 function stopChatWatching() {
   if (state.msgUnsub) { try { state.msgUnsub(); } catch {} state.msgUnsub = null; }
+  if (state.chatMetaUnsub) { try { state.chatMetaUnsub(); } catch {} state.chatMetaUnsub = null; }
+  state.chatMeta = null;
 }
 
 function otherName(uid) {
@@ -672,6 +676,11 @@ function openChat(otherUid) {
   state.messages = [];
   const cid = chatIdFor(state.user.uid, otherUid);
   state.chatId = cid;
+  state.chatMetaUnsub = watchChat(cid, (meta) => {
+    state.chatMeta = meta;
+    if (state.screen === "chat" && state.chatId === cid) renderChat();
+  });
+  markChatReadTo(cid, state.user.uid);
   show("chat");
   $("#chat-who").textContent = otherName(otherUid);
   renderChat();
@@ -685,6 +694,27 @@ function openChat(otherUid) {
 function renderChat() {
   const box = $("#msg-list");
   if (!box) return;
+  // Looking at the conversation is what marks it read. If the page is hidden the
+  // position does not move, so a chat left open in a background tab does not
+  // claim anything was seen.
+  if (state.chatId && state.user && document.visibilityState === "visible") {
+    const mine = state.user.uid;
+    const stamp = state.chatMeta && state.chatMeta.readAt ? state.chatMeta.readAt[mine] : null;
+    const myMs = stamp && typeof stamp.toMillis === "function" ? stamp.toMillis() : 0;
+    const newest = state.messages.reduce((t, m) => {
+      const ms = m.createdAt && typeof m.createdAt.toMillis === "function" ? m.createdAt.toMillis() : 0;
+      return ms > t ? ms : t;
+    }, 0);
+    // Only when there is something newer than what I already read, and only
+    // once per message: the write itself re-renders this screen, so a guard that
+    // waits for the server's answer would write again on every snapshot. The
+    // local mark is set before the write, not after it.
+    const marked = state.readMarked[state.chatId] || 0;
+    if (newest > myMs && newest > marked) {
+      state.readMarked[state.chatId] = newest;
+      markChatReadTo(state.chatId, mine);
+    }
+  }
   box.innerHTML = "";
   if (!state.messages.length) {
     box.append(el("div", "empty", "لسه مفيش رسائل في المحادثة دي. اكتب أول واحدة."));
@@ -700,7 +730,21 @@ function renderChat() {
         b.append(img);
       }
       if (m.text) b.append(document.createTextNode(m.text));
-      b.append(el("div", "msg-time", timeAgo(m.createdAt)));
+      const timeRow = el("div", "msg-time", timeAgo(m.createdAt));
+      if (mine) {
+        // One mark means sent. Two mean the other person had this chat open and
+        // this message on screen: the stamp is theirs, written when they
+        // looked, and compared with when the message was written.
+        const otherUid = state.chatOther;
+        const readAt = state.chatMeta && state.chatMeta.readAt ? state.chatMeta.readAt[otherUid] : null;
+        const readMs = readAt && typeof readAt.toMillis === "function" ? readAt.toMillis() : 0;
+        const sentMs = m.createdAt && typeof m.createdAt.toMillis === "function" ? m.createdAt.toMillis() : 0;
+        const seen = readMs && sentMs && readMs >= sentMs;
+        const tick = el("span", "msg-tick" + (seen ? " seen" : ""), seen ? "✓✓" : "✓");
+        tick.setAttribute("aria-label", seen ? "اتقريت" : "اتبعتت");
+        timeRow.prepend(tick);
+      }
+      b.append(timeRow);
       const del = el("button", "msg-del", "مسح من عندي");
       del.type = "button";
       del.addEventListener("click", async () => {
@@ -1099,7 +1143,14 @@ function askConfirm(message) {
   return new Promise((resolve) => {
     const modal = $("#confirm-modal");
     const text = $("#confirm-text");
-    if (!modal || !text) { resolve(window.confirm(message)); return; }
+    // If the panel is not on the page, the answer is no and the person is told
+    // why. There is no browser dialog to fall back to: the whole point of this
+    // helper is that the app never raises one.
+    if (!modal || !text) {
+      toast("مش عارف أفتح التأكيد دلوقتي، فالعملية مامشيتش. جرّب تحدّث الصفحة.");
+      resolve(false);
+      return;
+    }
     text.textContent = message;
     modal.hidden = false;
     const done = (answer) => {
