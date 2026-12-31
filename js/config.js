@@ -9,12 +9,10 @@ export const firebaseConfig = {
   appId: "1:418562069586:web:1a358ef40022b0daafbb8b"
 };
 
-// Deliberately empty in the public build. A browser-side key is public by
-// definition, so the Gemini call has to move behind a server route before the
-// AI summary is switched on here. Set this at build time only for a private
-// deployment, never in a public repo.
+// The summary goes through the Apps Script proxy below and nowhere else. There
+// is no key field here on purpose: a browser-side key is public by definition,
+// and an empty field is an invitation to fill it in.
 export const gemini = {
-  apiKey: "",
   endpoint: "https://script.google.com/macros/s/AKfycbwinyhOtYIuv-iyndalOzzIC3_4-moj_XsinzyFaJyTgzi05rnoHNueL9kvPYr4TAL4bw/exec",
   token: "echo_KIWyKoG-pzR8wrl3dvV0wGCi7xS_IY7Y",
   model: "gemini-3.1-flash-lite",

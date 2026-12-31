@@ -1,17 +1,18 @@
 // ---------------------------------------------------------------------------
 // Gemini summarisation.
 //
-// The key never lives in this page. The browser calls a small Apps Script web
-// app on the same Google account, which holds the key and forwards the request.
-// A direct-to-Gemini path stays here for a private deployment where a key in the
-// page is acceptable; it is off unless config.js carries a key.
+// The key never lives in this page, and there is no path from this file to
+// Google directly. The browser calls a small Apps Script web app on the same
+// Google account, which holds the key and forwards the request. A direct call
+// with a key in the page used to sit here, gated only by the key being filled
+// in; it is gone, so a filled-in key cannot turn the public page into a client
+// that talks to Google with it.
 // ---------------------------------------------------------------------------
 import { gemini } from "./config.js";
 import { auth } from "./api.js";
 
 const hasEndpoint = Boolean(gemini.endpoint && gemini.endpoint.indexOf("https://") === 0);
-const hasKey = Boolean(gemini.apiKey && gemini.apiKey.length > 10);
-export const aiEnabled = hasEndpoint || hasKey;
+export const aiEnabled = hasEndpoint;
 
 const SYSTEM = [
   "أنت محلل نقاشات عربي محترف. بتقرا تعليقات نقاش وترجّع تحليل منظم بصيغة JSON فقط.",
@@ -83,38 +84,6 @@ async function callEndpoint(prompt, mode) {
   if (mode === "translate") return data.translation || null;
   if (!data.summary) throw new Error("الخدمة رجعت رد فاضي");
   return data.summary;
-}
-
-async function callDirect(prompt) {
-  const models = [gemini.model, gemini.fallbackModel].filter(Boolean);
-  let lastError = null;
-  for (const model of models) {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gemini.apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: SYSTEM }] },
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.25,
-            responseMimeType: "application/json",
-            maxOutputTokens: 4096,
-            thinkingConfig: { thinkingBudget: 0 }
-          }
-        })
-      }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      const raw = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
-      return parseJson(raw);
-    }
-    lastError = `Gemini ${res.status}`;
-    if (res.status !== 503 && res.status !== 429) break;
-  }
-  throw new Error(lastError || "تعذر الوصول للموديل");
 }
 
 function parseJson(raw) {
@@ -211,7 +180,8 @@ function normalize(parsed, comments) {
 
 export async function generateSummary({ title, body, comments }) {
   const prompt = buildPrompt({ title, body, comments });
-  const parsed = hasEndpoint ? await callEndpoint(prompt, "summary") : await callDirect(prompt);
+  if (!hasEndpoint) throw new Error("الخدمة مش متظبطة، جرّب تاني بعد شوية.");
+  const parsed = await callEndpoint(prompt, "summary");
   return normalize(parsed, comments);
 }
 
@@ -249,7 +219,8 @@ function buildAskPrompt({ title, body, comments, question }) {
 
 export async function askDiscussion({ title, body, comments, question }) {
   const prompt = buildAskPrompt({ title, body, comments, question });
-  const parsed = hasEndpoint ? await callEndpoint(prompt, "ask") : await callDirect(prompt);
+  if (!hasEndpoint) throw new Error("الخدمة مش متظبطة، جرّب تاني بعد شوية.");
+  const parsed = await callEndpoint(prompt, "ask");
   return normalizeAsk(parsed, comments);
 }
 
