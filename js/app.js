@@ -364,6 +364,12 @@ function srcButton(ids) {
 // How many different people said it, and how much reaction it drew. Both are
 // counted from the comments, never taken from the model.
 function measureLine(item) {
+  const ids = item.commentIds || [];
+  // A summary stored before people were counted has no numbers of its own; say
+  // how many comments it rests on rather than showing a row of zeros.
+  if (typeof item.people !== "number") {
+    return ids.length === 1 ? "تعليق واحد" : `${ids.length} تعليقات`;
+  }
   const people = item.people || 0;
   const likes = item.likes || 0;
   const bits = [`${people} ${people === 1 ? "شخص" : "أشخاص"}`];
