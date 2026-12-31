@@ -1,0 +1,3178 @@
+import {
+  watchAuth, signUp, signIn, signOutUser, setAuthName, ensureUserDoc,
+  watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
+  fetchCommentsOnce,
+  watchSummary, lockSummary, saveSummary, releaseLock,
+  watchUser, watchUsers, updateProfileFields, claimUsername, releaseUsername,
+  watchFollowing, watchFollowers, setFollow, watchUserPosts,
+  setPostLike, editPost, deletePost, editComment, deleteComment,
+  notify, watchNotifications, markNotificationRead, markAllNotificationsRead, deleteNotification,
+  watchCommunities, watchCommunity, watchCommunityMembers, watchCommunityPosts,
+  createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
+  chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
+  blockUser, unblockUser, watchBlocked, fileReport,
+  watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
+  setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
+  watchSessions, watchMySession, startSession, touchSession, endSession, clearAllSessions,
+  sendVerification, refreshVerification,
+  watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
+  watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs
+} from "./api.js";
+import { generateSummary, aiEnabled, askDiscussion, translateText } from "./ai.js";
+import * as storage from "./storage.js";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+// Every element is wired through here. A missing element is skipped instead of
+// throwing: a page that lands without its script, or a script that lands before
+// its page, then costs one feature rather than the whole app. That is exactly
+// how a half-landed deploy took the site down twice.
+function on(target, event, fn, opts) {
+  const node = typeof target === "string" ? $(target) : target;
+  if (!node) return null;
+  node.addEventListener(event, fn, opts);
+  return node;
+}
+
+// Any stored image resolves through the adapter, whichever backend it lives on.
+function imageEl(descriptor, cls) {
+  const img = document.createElement("img");
+  img.className = cls || "";
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.alt = "";
+  storage.read(descriptor).then((src) => { if (src) img.src = src; }).catch(() => {});
+  return img;
+}
+
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+const SVG = (path, size = 13) =>
+  `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
+const ICON = {
+  heart: '<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l8.8 8.8 8.8-8.8a5.5 5.5 0 0 0 0-7.8z"/>',
+  reply: '<path d="M9 17H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2"/><path d="M13 21l4-4-4-4"/><path d="M7 13h10"/>',
+  source: '<path d="M9 18l6-6-6-6"/>',
+  chat: '<path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.9-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4z"/>',
+  people: '<path d="M17 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3.5"/><path d="M22 20v-2a4 4 0 0 0-3-3.9"/>',
+  bookmark: '<path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+  bookmarkFilled: '<path fill="currentColor" d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+  poll: '<path d="M6 20V10"/><path d="M12 20V4"/><path d="M18 20v-7"/>'
+};
+
+const MIN_COMMENTS_FOR_SUMMARY = 3;
+const MIN_PARTICIPANTS_FOR_SUMMARY = 2;
+
+const state = {
+  user: null, signedOut: false, screen: "feed", discussions: [],
+  postId: null, post: null, comments: [], summary: null,
+  generating: false, tab: "fusha", replyTo: null,
+  highlight: new Set(), pendingLikes: new Set(), unsubs: [],
+  users: {}, myFollowing: new Set(),
+  profileUid: null, profileUser: null, profilePosts: [],
+  profilePhoto: null, profileCover: null, followers: 0, following: 0,
+  editPhoto: null, editCover: null, punsubs: [],
+  notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
+  searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
+  communities: [], communityId: null, community: null, communityPosts: [], communityMembers: [],
+  communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed",
+  dms: [], dmUnsubs: [], chatOther: null, messages: [], msgUnsub: null,
+  blocked: new Set(), blockedUnsub: null, reportTarget: null,
+  suspended: null, suspUnsub: null, reports: [], modUnsub: null, isOwner: false,
+  modFilter: "all", modDays: 0, modlog: [], modlogUnsub: null, rulesEdit: false,
+  askAnswer: null, askBusy: false, askError: "", voice: null,
+  bookmarks: new Set(), savedPosts: [], votes: [], voteUnsub: null,
+  stories: [], rooms: [], roomId: null, room: null, roomMessages: [], roomUnsubs: [],
+  prefs: {}, savedBack: "feed",
+  sessionId: null, sessions: [], sessionTimer: null, mySessionUnsub: null, legalBack: "feed"
+};
+
+/* ------------------------------- helpers -------------------------------- */
+const timeAgo = (ts) => {
+  const ms = ts?.toMillis?.() ?? (typeof ts === "number" ? ts : 0);
+  if (!ms) return "الآن";
+  const mins = Math.round((Date.now() - ms) / 60000);
+  if (mins < 1) return "الآن";
+  if (mins < 60) return `قبل ${mins} دقيقة`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `قبل ${hrs} ساعة`;
+  return `قبل ${Math.round(hrs / 24)} يوم`;
+};
+
+// No photos yet: initials on a colour derived from the user id, so the same
+// person always gets the same colour on every device.
+const AV_COLORS = ["#7c3aed", "#c026d3", "#9333ea", "#4f46e5", "#db2777", "#6d28d9", "#a21caf", "#5b21b6"];
+function avatarFor(authorId, authorName, cls) {
+  const known = state.users[authorId] || {};
+  const gone = Boolean(authorId) && !state.users[authorId];
+  const name = (authorName || known.displayName || "مستخدم").trim();
+  const parts = name.split(/\s+/).filter(Boolean);
+  const initials = parts[0]?.[0] || "؟";
+  let h = 0;
+  for (const ch of (authorId || name)) h = (h * 31 + ch.charCodeAt(0)) % 9973;
+  const a = el("div", cls || "av", initials);
+  const thumb = storage.thumbOf(known);
+  if (thumb) {
+    a.textContent = "";
+    a.style.backgroundImage = `url("${thumb}")`;
+    a.style.backgroundSize = "cover";
+    a.style.backgroundPosition = "center";
+  } else {
+    a.style.background = AV_COLORS[h % AV_COLORS.length];
+  }
+  if (gone) a.classList.add("av-gone");
+  if (authorId) {
+    a.style.cursor = "pointer";
+    a.addEventListener("click", (e) => { e.stopPropagation(); openProfile(authorId); });
+  }
+  return a;
+}
+
+
+/* -------------------------------- search -------------------------------- */
+//
+// Arabic is written more than one way. The same word can carry a different
+// alef, a hamza, a ta marbuta or an alef maqsura, and most people type it with
+// no diacritics at all. So both sides of every comparison are folded to one
+// shape first, and only then compared. That is the whole trick: «مصطفى» and
+// «مصطفي» become the same string, and so do «بحث» and «البحث».
+//
+// What it costs: nothing per keystroke. Discussions and people are already in
+// memory from the live listeners the app keeps open. Comments are read once per
+// discussion per session, on the first search, and then searched in memory.
+
+function normAr(s) {
+  return String(s || "")
+    .replace(/[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u08D3-\u08E1]/g, "") // diacritics
+    .replace(/\u0640/g, "")                                   // tatweel ـ
+    .replace(/[\u0622\u0623\u0625\u0671\u0672\u0673]/g, "\u0627") // آ أ إ ٱ -> ا
+    .replace(/\u0629/g, "\u0647")                             // ة -> ه
+    .replace(/[\u0649\u0626\u06CC\u06D2]/g, "\u064A")          // ى ئ -> ي
+    .replace(/\u0624/g, "\u0648")                             // ؤ -> و
+    .replace(/[\u0621\u0654\u0655]/g, "")                     // ء -> dropped
+    .replace(/\u06A9/g, "\u0643")                             // ک -> ك
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function searchTokens(q) {
+  return normAr(q).split(" ").filter((t) => t.length > 0);
+}
+
+// «ال» and «لل» are the article. Typing «بحث» must find «البحث», and typing
+// «البحث» must find «بحث», so both forms of each token are tried.
+function tokenForms(t) {
+  const out = [t];
+  if (t.length > 3 && t.startsWith("ال")) out.push(t.slice(2));
+  if (t.length > 3 && t.startsWith("لل")) out.push(t.slice(2));
+  if (t.length > 4 && t.startsWith("بال")) out.push(t.slice(3));
+  if (t.length > 4 && t.startsWith("كال")) out.push(t.slice(3));
+  return out;
+}
+
+function matchesQuery(hay, tokens) {
+  if (!tokens.length) return false;
+  const h = normAr(hay);
+  return tokens.every((t) => tokenForms(t).some((f) => h.includes(f)));
+}
+
+function searchSnippet(text, len = 130) {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  return t.length > len ? t.slice(0, len).trim() + "…" : t;
+}
+
+// One read per discussion per session, never per keystroke.
+async function ensureCommentIndex() {
+  const idx = state.searchIndex;
+  if (idx.done || idx.running) return;
+  idx.running = true;
+  for (const d of state.discussions.slice()) {
+    if (idx.comments[d.id]) continue;
+    try {
+      const cs = await fetchCommentsOnce(d.id);
+      idx.comments[d.id] = cs.map((c) => ({ id: c.id, text: c.body || "", authorName: c.authorName || "" }));
+    } catch {
+      idx.comments[d.id] = [];
+    }
+    if (state.screen === "search" && $("#search-input").value.trim()) renderSearch();
+  }
+  idx.done = true;
+  idx.running = false;
+  if (state.screen === "search") renderSearch();
+}
+
+function searchRow(onClick) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "search-row";
+  row.addEventListener("click", onClick);
+  return row;
+}
+
+function renderSearch() {
+  const box = $("#search-results");
+  const hint = $("#search-hint");
+  if (!box) return;
+  const q = $("#search-input").value.trim();
+  box.innerHTML = "";
+  if (!q) {
+    hint.hidden = false;
+    hint.textContent = "اكتب كلمة، وندوّرلك عليها في النقاشات والتعليقات والناس.";
+    return;
+  }
+  const tokens = searchTokens(q);
+  const posts = [];
+  state.discussions.forEach((d) => {
+    const inTitle = matchesQuery(d.title || "", tokens);
+    const inBody = matchesQuery(d.body || "", tokens);
+    let comment = null;
+    (state.searchIndex.comments[d.id] || []).some((c) => {
+      if (matchesQuery(c.text, tokens)) { comment = c; return true; }
+      return false;
+    });
+    if (inTitle || inBody || comment) {
+      posts.push({ d, fromComment: !inTitle && !inBody && !!comment, comment });
+    }
+  });
+  const people = Object.entries(state.users).map(([id, u]) => ({ id, ...u }))
+    .filter((u) => u && (matchesQuery(u.displayName || "", tokens) || matchesQuery(u.username || "", tokens)))
+    .sort((a, b) => String(a.displayName || "").localeCompare(String(b.displayName || ""), "ar"));
+
+  if (!posts.length && !people.length) {
+    hint.hidden = true;
+    const empty = el("div", "search-empty");
+    empty.append(el("b", "", "مفيش نتيجة لـ «" + q + "»"));
+    empty.append(document.createTextNode(
+      state.searchIndex.done
+        ? "جرّب كلمة تانية، أو كلمة أقل. إحنا بندوّر في العنوان والنص والتعليقات وأسماء الناس."
+        : "لسه بندوّر في تعليقات النقاشات… جرّب تاني بعد لحظة."
+    ));
+    box.append(empty);
+    return;
+  }
+  hint.hidden = true;
+
+  if (posts.length) {
+    box.append(el("div", "search-group", "النقاشات · " + posts.length));
+    posts.forEach(({ d, fromComment, comment }) => {
+      const row = searchRow(() => openPost(d.id));
+      row.append(avatarFor(d.authorId, d.authorName, "sr-av"));
+      const main = el("div", "sr-main");
+      main.append(el("div", "sr-title", d.title || "(بدون عنوان)"));
+      const sub = fromComment ? comment.text : (d.body || "");
+      if (sub) main.append(el("div", "sr-sub", searchSnippet(sub)));
+      if (fromComment) main.append(el("span", "sr-tag", "ظهر في تعليق"));
+      main.append(el("div", "sr-sub", (d.authorName || "مستخدم") + " · " + (d.commentCount || 0) + " تعليق"));
+      row.append(main);
+      box.append(row);
+    });
+  }
+  if (people.length) {
+    box.append(el("div", "search-group", "الناس · " + people.length));
+    people.forEach((u) => {
+      const row = searchRow(() => openProfile(u.id));
+      row.append(avatarFor(u.id, u.displayName, "sr-av"));
+      const main = el("div", "sr-main");
+      main.append(el("div", "sr-title", u.displayName || "مستخدم"));
+      const bits = [];
+      if (u.username) bits.push("@" + u.username);
+      if (u.bio) bits.push(searchSnippet(u.bio, 60));
+      main.append(el("div", "sr-sub", bits.join(" · ") || "من غير يوزرنيم"));
+      row.append(main);
+      box.append(row);
+    });
+  }
+  if (!state.searchIndex.done) {
+    box.append(el("div", "search-hint", "بندوّر كمان في تعليقات النقاشات…"));
+  }
+}
+
+function openSearch(from) {
+  state.searchBack = from && from !== "search" ? from : "feed";
+  show("search");
+  const input = $("#search-input");
+  $("#search-clear").hidden = !input.value;
+  renderSearch();
+  setTimeout(() => input.focus(), 30);
+  ensureCommentIndex();
+}
+
+
+/* ------------------------------ communities ------------------------------ */
+//
+// A community is a name, a description and a member list. Its discussions are
+// ordinary posts carrying a communityId, so everything inside one, the summary,
+// the comments, the replies, the likes and the notifications, is the same code
+// as outside. Nothing here duplicates the discussion.
+
+function openCommunities() {
+  show("communities");
+  renderCommunities();
+}
+
+function renderCommunities() {
+  const list = $("#comm-list");
+  if (!list) return;
+  list.innerHTML = "";
+  $("#comm-new").hidden = !state.user;
+  if (!state.communities.length) {
+    list.append(el("div", "empty", "لسه مفيش مجتمعات. اعمل أول واحد."));
+    return;
+  }
+  state.communities.forEach((c) => {
+    const card = el("div", "comm-card");
+    card.append(el("div", "comm-name", c.name || "مجتمع"));
+    if (c.description) card.append(el("div", "comm-desc", c.description));
+    const foot = el("div", "comm-foot");
+    foot.append(el("span", "comm-pill", (c.memberCount || 0) + " عضو"));
+    foot.append(el("span", null, "أسسه " + (c.ownerName || "مستخدم")));
+    card.append(foot);
+    card.addEventListener("click", () => openCommunity(c.id));
+    list.append(card);
+  });
+}
+
+function stopCommunityWatching() {
+  state.communityUnsubs.forEach((u) => { try { u(); } catch {} });
+  state.communityUnsubs = [];
+}
+
+function openCommunity(id) {
+  stopCommunityWatching();
+  state.communityId = id;
+  state.community = null;
+  state.communityPosts = [];
+  state.communityMembers = [];
+  show("community");
+  renderCommunity();
+  state.communityUnsubs.push(watchCommunity(id, (c) => { state.community = c; renderCommunity(); }));
+  state.communityUnsubs.push(watchCommunityMembers(id, (m) => { state.communityMembers = m; renderCommunity(); }));
+  state.communityUnsubs.push(watchCommunityPosts(id, (p) => { state.communityPosts = p; renderCommunity(); }));
+}
+
+function renderCommunity() {
+  const c = state.community;
+  if (!c) return;
+  const isOwner = state.user && c.ownerId === state.user.uid;
+  const isMember = state.communityMembers.some((m) => m.id === state.user?.uid);
+  $("#c-name").textContent = c.name || "مجتمع";
+  $("#c-desc").textContent = c.description || "";
+  const meta = $("#c-meta");
+  meta.innerHTML = "";
+  meta.append(el("span", "comm-pill", (c.memberCount || 0) + " عضو"));
+  meta.append(el("span", null, "أسسه " + (c.ownerName || "مستخدم")));
+
+  const actions = $("#c-actions");
+  actions.innerHTML = "";
+  if (state.user) {
+    const b = el("button", "btn" + (isMember ? " ghost" : ""), isMember ? "خروج من المجتمع" : "انضمام");
+    b.type = "button";
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        if (isMember) await leaveCommunity(c.id);
+        else await joinCommunity(c.id);
+      } catch (ex) {
+        alert(ex?.message || "مش عارف أكمّل");
+      } finally { b.disabled = false; }
+    });
+    actions.append(b);
+  }
+  if (isOwner) {
+    const e = el("button", "btn ghost", "تعديل");
+    e.type = "button";
+    e.addEventListener("click", () => openCommunityModal(c));
+    actions.append(e);
+    const d = el("button", "btn ghost", "حذف المجتمع");
+    d.type = "button";
+    d.addEventListener("click", async () => {
+      if (!confirm("تحذف المجتمع؟ النقاشات اللي جواه هتفضل موجودة في الفيد.")) return;
+      d.disabled = true;
+      try {
+        await deleteCommunity(c.id);
+        stopCommunityWatching();
+        state.communityId = null; state.community = null;
+        openCommunities();
+      } catch (ex) {
+        alert(ex?.message || "مش عارف أحذف");
+      } finally { d.disabled = false; }
+    });
+    actions.append(d);
+  }
+  // Who am I inside this community, and what am I allowed to do here.
+  const mods = c.mods || [];
+  const myRole = isOwner ? "owner" : (state.user && mods.includes(state.user.uid) ? "mod" : "member");
+  const canMod = Boolean(state.user) && (myRole === "owner" || myRole === "mod");
+
+  const rulesBox = $("#c-rules");
+  rulesBox.innerHTML = "";
+  if (c.rules || canMod) {
+    rulesBox.hidden = false;
+    rulesBox.append(el("div", "h", "قواعد المجتمع"));
+    if (state.rulesEdit && canMod) {
+      const ta = el("textarea");
+      ta.value = c.rules || "";
+      ta.rows = 5;
+      ta.maxLength = 1000;
+      ta.setAttribute("aria-label", "قواعد المجتمع");
+      ta.style.width = "100%";
+      const save = el("button", "btn", "حفظ القواعد");
+      save.type = "button";
+      save.addEventListener("click", async () => {
+        save.disabled = true;
+        try { await saveCommunityMeta(c.id, { rules: ta.value }); state.rulesEdit = false; renderCommunity(); }
+        catch (ex) { alert(ex?.message || "مش عارف أحفظ"); }
+        finally { save.disabled = false; }
+      });
+      rulesBox.append(ta, save);
+    } else {
+      rulesBox.append(el("div", null, c.rules || "لسه مفيش قواعد مكتوبة."));
+      if (canMod) {
+        const e2 = el("button", "mini", "تعديل القواعد");
+        e2.type = "button";
+        e2.style.cssText = "background:none;border:0;color:var(--accent);font:inherit;font-size:12px;text-decoration:underline;cursor:pointer;padding:6px 0 0";
+        e2.addEventListener("click", () => { state.rulesEdit = true; renderCommunity(); });
+        rulesBox.append(e2);
+      }
+    }
+  } else {
+    rulesBox.hidden = true;
+  }
+
+  $("#c-post-new").hidden = !state.user;
+  $("#c-members-count").textContent = state.communityMembers.length ? "· " + state.communityMembers.length : "";
+
+  const mem = $("#c-members");
+  mem.innerHTML = "";
+  if (!state.communityMembers.length) mem.append(el("div", "profile-empty", "لسه محدش انضم."));
+  state.communityMembers.forEach((m) => {
+    const chip = el("div", "c-member");
+    chip.append(avatarFor(m.id, m.displayName, "av"));
+    chip.append(el("span", null, m.displayName || "مستخدم"));
+    const r = m.id === c.ownerId ? "owner" : (mods.includes(m.id) ? "mod" : "member");
+    if (r !== "member") chip.append(el("span", "role", r === "owner" ? "صاحب المجتمع" : "مشرف"));
+    // The owner can hand out and take back the mod role; a mod can only remove
+    // plain members. Nobody can act on the owner.
+    if (state.user && m.id !== state.user.uid && m.id !== c.ownerId) {
+      if (myRole === "owner") {
+        const t = el("button", "mini", r === "mod" ? "شيل الإشراف" : "خلّيه مشرف");
+        t.type = "button";
+        t.setAttribute("aria-label", (r === "mod" ? "إلغاء إشراف " : "ترقية ") + (m.displayName || ""));
+        t.addEventListener("click", async () => {
+          t.disabled = true;
+          try { await setMemberRole(c.id, m.id, r === "mod" ? "member" : "mod"); }
+          catch (ex) { alert(ex?.message || "مش عارف أغيّر الدور"); }
+          finally { t.disabled = false; }
+        });
+        chip.append(t);
+      }
+      if (canMod && (myRole === "owner" || r === "member")) {
+        const x = el("button", "mini", "إزالة");
+        x.type = "button";
+        x.setAttribute("aria-label", "إزالة " + (m.displayName || "") + " من المجتمع");
+        x.addEventListener("click", async () => {
+          if (!confirm("تشيل " + (m.displayName || "العضو") + " من المجتمع؟")) return;
+          x.disabled = true;
+          try { await removeMember(c.id, m.id); }
+          catch (ex) { alert(ex?.message || "مش عارف أشيله"); }
+          finally { x.disabled = false; }
+        });
+        chip.append(x);
+      }
+    }
+    mem.append(chip);
+  });
+
+  const box = $("#c-posts");
+  box.innerHTML = "";
+  if (!state.communityPosts.length) {
+    box.append(el("div", "empty", "لسه مفيش نقاش في المجتمع ده."));
+  } else {
+    const pinned = state.communityPosts.find((d) => d.id === c.pinnedPostId);
+    const ordered = pinned ? [pinned, ...state.communityPosts.filter((d) => d.id !== pinned.id)] : state.communityPosts;
+    ordered.forEach((d) => {
+      const card = el("div", "post-card");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
+      const who = el("div", "author-row");
+      who.append(avatarFor(d.authorId, d.authorName));
+      who.append(el("span", "author-name", d.authorName || "مستخدم"));
+      card.append(who);
+      card.append(el("div", "post-title", d.title));
+      if (d.body) card.append(el("div", "post-preview", d.body));
+      if (d.id === c.pinnedPostId) card.append(el("span", "pin-chip", "مثبّت"));
+      const meta2 = el("div", "post-meta");
+      meta2.append(el("span", null, `${d.commentCount || 0} تعليق`));
+      meta2.append(el("span", null, "·"));
+      meta2.append(el("span", null, timeAgo(d.lastActivityAt)));
+      if (canMod) {
+        const pin = el("button", "mini", d.id === c.pinnedPostId ? "شيل التثبيت" : "ثبّت");
+        pin.type = "button";
+        pin.style.cssText = "background:none;border:0;color:var(--accent);font:inherit;font-size:11.5px;text-decoration:underline;cursor:pointer";
+        pin.setAttribute("aria-label", (d.id === c.pinnedPostId ? "إلغاء تثبيت " : "تثبيت ") + (d.title || ""));
+        pin.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          pin.disabled = true;
+          try { await saveCommunityMeta(c.id, { pinnedPostId: d.id === c.pinnedPostId ? null : d.id }); }
+          catch (ex) { alert(ex?.message || "مش عارف أثبّت"); }
+          finally { pin.disabled = false; }
+        });
+        meta2.append(pin);
+      }
+      card.append(meta2);
+      card.addEventListener("click", () => openPost(d.id));
+      box.append(card);
+    });
+  }
+}
+
+function openCommunityModal(c) {
+  state.editingCommunity = c || null;
+  $("#comm-modal-title").textContent = c ? "تعديل المجتمع" : "مجتمع جديد";
+  $("#comm-name").value = c ? (c.name || "") : "";
+  $("#comm-desc").value = c ? (c.description || "") : "";
+  $("#comm-error").textContent = "";
+  $("#comm-modal").hidden = false;
+  $("#comm-name").focus();
+}
+
+on("#nav-communities", "click", () => openCommunities());
+on("#comm-back", "click", () => show("feed"));
+on("#c-back", "click", () => { stopCommunityWatching(); state.communityId = null; openCommunities(); });
+on("#comm-new", "click", () => openCommunityModal(null));
+on("#comm-cancel", "click", () => { $("#comm-modal").hidden = true; });
+on("#c-post-new", "click", () => openComposer(state.communityId));
+on("#comm-save", "click", async () => {
+  const name = $("#comm-name").value.trim();
+  const description = $("#comm-desc").value.trim();
+  const err = $("#comm-error");
+  err.textContent = "";
+  if (name.length < 2) { err.textContent = "الاسم لازم يكون حرفين على الأقل."; return; }
+  if (name.length > 60) { err.textContent = "الاسم طويل أوي."; return; }
+  if (description.length > 300) { err.textContent = "الوصف أطول من ٣٠٠ حرف."; return; }
+  const btn = $("#comm-save");
+  btn.disabled = true;
+  try {
+    if (state.editingCommunity) {
+      await editCommunity(state.editingCommunity.id, { name, description });
+      $("#comm-modal").hidden = true;
+    } else {
+      const id = await createCommunity({ name, description });
+      $("#comm-modal").hidden = true;
+      openCommunity(id);
+      return;
+    }
+  } catch (ex) {
+    err.textContent = ex?.message || "مش عارف أحفظ";
+  } finally { btn.disabled = false; }
+});
+
+
+/* ------------------------------- messages ------------------------------- */
+//
+// Nothing listens in the background. The conversation list listens while the
+// messages screen is open, a thread listens while it is open, and both stop the
+// moment they close. Sending is two writes: the message, and the chat summary
+// that the list reads instead of reading every thread.
+
+function stopDmWatching() {
+  state.dmUnsubs.forEach((u) => { try { u(); } catch {} });
+  state.dmUnsubs = [];
+}
+function stopChatWatching() {
+  if (state.msgUnsub) { try { state.msgUnsub(); } catch {} state.msgUnsub = null; }
+}
+
+function otherName(uid) {
+  const u = state.users[uid];
+  return (u && u.displayName) || "مستخدم";
+}
+
+function openDms() {
+  stopDmWatching();
+  show("dms");
+  renderDms();
+  if (!state.user) return;
+  state.dmUnsubs.push(watchChats(state.user.uid, (rows) => { state.dms = rows; renderDms(); }));
+  if (!state.blockedUnsub) {
+    state.blockedUnsub = watchBlocked(state.user.uid, (set) => { state.blocked = set; });
+  }
+}
+
+function renderDms() {
+  const list = $("#dm-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const unread = state.dms.reduce((n, c) => n + ((c.unread && c.unread[state.user?.uid]) || 0), 0);
+  const badge = $("#nav-dms-badge");
+  if (badge) { badge.hidden = !unread; badge.textContent = unread || ""; }
+  if (!state.dms.length) {
+    list.append(el("div", "empty", "لسه مفيش رسائل. ابدأ محادثة."));
+    return;
+  }
+  state.dms.forEach((c) => {
+    const other = (c.members || []).find((m) => m !== state.user?.uid) || "";
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dm-row";
+    row.append(avatarFor(other, (c.names && c.names[other]) || otherName(other), "sr-av"));
+    const main = el("div", "dm-main");
+    main.append(el("div", "dm-name", (c.names && c.names[other]) || otherName(other)));
+    main.append(el("div", "dm-last", (c.lastSender === state.user?.uid ? "أنت: " : "") + (c.lastText || "")));
+    row.append(main);
+    const n = (c.unread && c.unread[state.user?.uid]) || 0;
+    if (n) row.append(el("div", "dm-unread", String(n)));
+    row.addEventListener("click", () => openChat(other));
+    list.append(row);
+  });
+}
+
+function openChat(otherUid) {
+  if (!state.user || !otherUid) return;
+  stopChatWatching();
+  state.chatOther = otherUid;
+  state.messages = [];
+  const cid = chatIdFor(state.user.uid, otherUid);
+  state.chatId = cid;
+  show("chat");
+  $("#chat-who").textContent = otherName(otherUid);
+  renderChat();
+  state.msgUnsub = watchMessages(cid, (rows) => {
+    state.messages = rows;
+    renderChat();
+    markChatRead(cid, state.user.uid).catch(() => {});
+  });
+}
+
+function renderChat() {
+  const box = $("#msg-list");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.messages.length) {
+    box.append(el("div", "empty", "لسه مفيش رسائل في المحادثة دي. اكتب أول واحدة."));
+  }
+  state.messages
+    .filter((m) => !(m.deletedFor || []).includes(state.user?.uid))
+    .forEach((m) => {
+      const mine = m.senderId === state.user?.uid;
+      const b = el("div", "msg" + (mine ? " me" : ""));
+      if (m.image) {
+        const img = imageEl(m.image, "msg-img");
+        img.addEventListener("click", () => storage.read(m.image).then((src) => { if (src) window.open(src, "_blank"); }));
+        b.append(img);
+      }
+      if (m.text) b.append(document.createTextNode(m.text));
+      b.append(el("div", "msg-time", timeAgo(m.createdAt)));
+      const del = el("button", "msg-del", "مسح من عندي");
+      del.type = "button";
+      del.addEventListener("click", async () => {
+        try { await deleteMessageForMe(state.chatId, m.id, state.user.uid); }
+        catch (ex) { alert(ex?.message || "مش عارف أمسح"); }
+      });
+      b.append(del);
+      box.append(b);
+    });
+  const blocked = state.blocked.has(state.chatOther);
+  const note = $("#chat-note");
+  note.hidden = !blocked;
+  note.textContent = blocked ? "أنت حاظر الشخص ده. مش هتقدر تبعتله رسايل، وهو مش هيعرف." : "";
+  $("#msg-input").disabled = blocked;
+  $("#msg-submit").disabled = blocked;
+  $("#chat-block").textContent = blocked ? "إلغاء الحظر" : "حظر";
+  const scroller = document.scrollingElement || document.documentElement;
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function openDmPicker() {
+  $("#dm-search").value = "";
+  renderDmPeople("");
+  $("#dm-new-modal").hidden = false;
+  $("#dm-search").focus();
+}
+
+function renderDmPeople(q) {
+  const box = $("#dm-people");
+  box.innerHTML = "";
+  const tokens = q.trim() ? searchTokens(q) : [];
+  const people = Object.entries(state.users).map(([id, u]) => ({ id, ...u }))
+    .filter((u) => u && u.id !== state.user?.uid)
+    .filter((u) => !tokens.length || matchesQuery(u.displayName || "", tokens) || matchesQuery(u.username || "", tokens))
+    .slice(0, 40);
+  if (!people.length) {
+    box.append(el("div", "empty", "مفيش حد بالاسم ده."));
+    return;
+  }
+  people.forEach((u) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dm-row";
+    row.append(avatarFor(u.id, u.displayName, "sr-av"));
+    const main = el("div", "dm-main");
+    main.append(el("div", "dm-name", u.displayName || "مستخدم"));
+    if (u.username) main.append(el("div", "dm-last", "@" + u.username));
+    row.append(main);
+    row.addEventListener("click", () => {
+      $("#dm-new-modal").hidden = true;
+      openChat(u.id);
+    });
+    box.append(row);
+  });
+}
+
+on("#nav-dms", "click", () => openDms());
+on("#dms-back", "click", () => { stopDmWatching(); show("feed"); });
+on("#dm-new", "click", () => openDmPicker());
+on("#dm-new-cancel", "click", () => { $("#dm-new-modal").hidden = true; });
+on("#dm-search", "input", (e) => renderDmPeople(e.target.value));
+on("#chat-back", "click", () => {
+  stopChatWatching();
+  state.chatOther = null;
+  openDms();
+});
+on("#msg-image", "change", async (e) => {
+  const file = e.target.files?.[0];
+  const box = $("#msg-preview");
+  state.msgImage = null;
+  box.hidden = true; box.innerHTML = "";
+  if (!file) return;
+  try {
+    const res = await storage.preview(file, "chat");
+    if (!res.dataUrl || res.bytes > storage.LIMITS.chat.maxBytes) {
+      alert(`الصورة كبيرة أوي. الحد ${storage.LIMITS.chat.label}.`);
+      return;
+    }
+    const img = document.createElement("img");
+    img.src = res.dataUrl;
+    box.append(img); box.hidden = false;
+    state.msgImage = file;
+  } catch {
+    alert("مش عارف أقرا الصورة دي.");
+  }
+});
+
+on("#msg-form", "submit", async (e) => {
+  e.preventDefault();
+  const input = $("#msg-input");
+  const text = input.value.trim();
+  if ((!text && !state.msgImage) || !state.chatId || !state.chatOther) return;
+  input.value = "";
+  $("#msg-submit").disabled = true;
+  const picked = state.msgImage;
+  state.msgImage = null;
+  $("#msg-preview").hidden = true;
+  $("#msg-preview").innerHTML = "";
+  $("#msg-image").value = "";
+  try {
+    const image = picked ? await storage.put(state.user.uid, "chat", picked) : null;
+    await sendMessage(state.chatId, state.chatOther, text, {
+      [state.user.uid]: state.user.displayName || "مستخدم",
+      [state.chatOther]: otherName(state.chatOther)
+    }, image);
+  } catch (ex) {
+    input.value = text;
+    alert(ex?.message === "Missing or insufficient permissions."
+      ? "مش عارف أبعت: فيه حظر بينك وبين الشخص ده."
+      : (ex?.message || "مش عارف أبعت"));
+  } finally {
+    $("#msg-submit").disabled = state.blocked.has(state.chatOther);
+  }
+});
+on("#chat-block", "click", async () => {
+  const target = state.chatOther;
+  if (!target || !state.user) return;
+  const blocked = state.blocked.has(target);
+  try {
+    if (blocked) await unblockUser(state.user.uid, target);
+    else await blockUser(state.user.uid, target);
+    state.blocked = new Set(state.blocked);
+    if (blocked) state.blocked.delete(target); else state.blocked.add(target);
+    renderChat();
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أغيّر الحظر");
+  }
+});
+
+/* -------------------------------- reports -------------------------------- */
+function openReport(target) {
+  if (!state.user) { show("auth"); return; }
+  state.reportTarget = target;
+  $("#report-what").textContent = target.label || "";
+  $("#report-reason").value = "";
+  $("#report-error").textContent = "";
+  $("#report-modal").hidden = false;
+  $("#report-reason").focus();
+}
+on("#chat-report", "click", () => openReport({
+  targetType: "message", targetId: state.chatId, targetOwnerId: state.chatOther,
+  label: "إبلاغ عن المحادثة مع " + otherName(state.chatOther)
+}));
+on("#report-cancel", "click", () => { $("#report-modal").hidden = true; });
+on("#report-send", "click", async () => {
+  const reason = $("#report-reason").value.trim();
+  const err = $("#report-error");
+  if (reason.length < 3) { err.textContent = "اكتب سبب الإبلاغ."; return; }
+  const btn = $("#report-send");
+  btn.disabled = true;
+  try {
+    await fileReport({ ...state.reportTarget, reason });
+    $("#report-modal").hidden = true;
+    alert("وصلنا الإبلاغ. شكراً.");
+  } catch (ex) {
+    err.textContent = ex?.message || "مش عارف أبعت الإبلاغ";
+  } finally { btn.disabled = false; }
+});
+
+
+/* ------------------------------- moderation ------------------------------ */
+//
+// The queue is one place, and the rules make it readable by the site owner
+// alone: everyone else asking for it is refused by the database, not by a
+// hidden button. The actions here are owner-only for the same reason.
+
+const OWNER_EMAIL = "mohamedahmed90016@gmail.com";
+
+function checkOwner() {
+  state.isOwner = Boolean(state.user && state.user.email === OWNER_EMAIL);
+  if (state.modlogUnsub) { try { state.modlogUnsub(); } catch {} state.modlogUnsub = null; }
+  // The log is the owner's, so only the owner listens to it. Anyone else asking
+  // would just be refused by the rules and log an error.
+  if (state.isOwner) {
+    state.modlogUnsub = watchModlog((rows) => { state.modlog = rows; renderModlog(); });
+  } else {
+    state.modlog = [];
+  }
+  const pill = $("#more-mod");
+  if (pill) pill.hidden = !state.isOwner;
+}
+
+function openModeration() {
+  if (!state.isOwner) {
+    // Not the site owner: say so plainly rather than showing an empty screen.
+    show("moderation");
+    const list = $("#mod-list");
+    if (list) {
+      list.innerHTML = "";
+      const box = el("div", "search-empty");
+      box.append(el("b", null, "الشاشة دي لصاحب الموقع بس"));
+      box.append(document.createTextNode("الإبلاغات بتوصل لحساب صاحب الموقع، ومحدش غير بيشوفها."));
+      list.append(box);
+    }
+    return;
+  }
+  show("moderation");
+  renderModeration();
+  if (!state.modUnsub) {
+    state.modUnsub = watchReports((rows) => { state.reports = rows; renderModeration(); });
+  }
+}
+
+function reportTargetText(r) {
+  if (r.targetType === "post") return "نقاش";
+  if (r.targetType === "comment") return "تعليق";
+  if (r.targetType === "message") return "محادثة";
+  if (r.targetType === "profile") return "حساب";
+  if (r.targetType === "appeal") return "استئناف";
+  return r.targetType || "";
+}
+
+function renderModeration() {
+  const list = $("#mod-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.reports.length) {
+    list.append(el("div", "empty", "مفيش إبلاغات مفتوحة."));
+    return;
+  }
+  const rows = state.reports.filter((r) => state.modFilter === "all" || r.targetType === state.modFilter);
+  if (!rows.length) {
+    list.append(el("div", "empty", "مفيش إبلاغات في الفلتر ده."));
+    renderModlog();
+    return;
+  }
+  rows.forEach((r) => {
+    const card = el("div", "mod-card");
+    const top = el("div", "mod-top");
+    top.append(el("span", null, reportTargetText(r)));
+    top.append(el("span", null, timeAgo(r.createdAt)));
+    card.append(top);
+    card.append(el("div", "mod-what", "من " + (r.reporterName || "مستخدم")));
+    card.append(el("div", "mod-reason", r.reason || ""));
+    const acts = el("div", "mod-actions");
+    const postId = (r.targetType === "comment") ? String(r.targetId || "").split("/")[0] : r.targetId;
+    const commentId = (r.targetType === "comment") ? String(r.targetId || "").split("/")[1] : null;
+
+    const mk = (label, cls, fn) => {
+      const b = el("button", cls, label);
+      b.type = "button";
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try { await fn(); await resolveReport(r.id, "closed"); }
+        catch (ex) { alert(ex?.message || "مش عارف أنفّذ"); }
+        finally { b.disabled = false; }
+      });
+      return b;
+    };
+    if (r.targetType === "post" || r.targetType === "comment") {
+      acts.append(mk("إخفاء المحتوى", "", () => hideContent({ postId, commentId })));
+      acts.append(mk("حذف المحتوى", "danger", () => removeContent({ postId, commentId })));
+    }
+    if (r.targetOwnerId) {
+      acts.append(mk("إيقاف الحساب", "danger", () => suspendWithDuration(r.targetOwnerId, r.reason)));
+    }
+    acts.append(mk("تجاهل", "", async () => {}));
+    card.append(acts);
+    list.append(card);
+  });
+  renderModlog();
+}
+
+/* moderation is opened from the المزيد sheet now */
+on("#mod-back", "click", () => show("feed"));
+
+// A suspended account sees why, and can ask for a review from the same banner.
+function renderSuspension() {
+  const box = $("#susp-banner");
+  if (!box) return;
+  const s = state.suspended;
+  box.hidden = !s;
+  if (!s) return;
+  box.innerHTML = "";
+  box.append(el("b", null, "حسابك موقوف عن النشر"));
+  box.append(document.createTextNode(s.reason ? "السبب: " + s.reason : "من غير سبب مكتوب."));
+  const ap = el("button", "report-link", "اعمل استئناف");
+  ap.type = "button";
+  ap.addEventListener("click", () => openReport({
+    targetType: "appeal", targetId: state.user.uid, targetOwnerId: state.user.uid,
+    label: "استئناف على إيقاف الحساب"
+  }));
+  box.append(ap);
+}
+
+
+/* ------------------------------ ask about it ------------------------------ */
+function renderAsk() {
+  const box = $("#ask-panel");
+  if (!box) return;
+  box.innerHTML = "";
+  if (state.askBusy) {
+    box.append(el("div", "ask-busy", "بيدوّر في تعليقات النقاش…"));
+    return;
+  }
+  if (state.askError) {
+    box.append(el("div", "ask-error", state.askError));
+    return;
+  }
+  const a = state.askAnswer;
+  if (!a) return;
+  const card = el("div", "ask-answer" + (a.found ? "" : " miss"));
+  card.append(document.createTextNode(a.text));
+  if (a.found && a.commentIds.length) {
+    const row = el("div");
+    const b = el("button", "ask-cite");
+    b.type = "button";
+    b.innerHTML = SVG(ICON.source, 11) + `<span>${a.commentIds.length} تعليق استندت عليهم</span>`;
+    b.addEventListener("click", () => openSources(a.commentIds));
+    row.append(b);
+    card.append(row);
+  }
+  box.append(card);
+}
+
+on("#ask-form", "submit", async (e) => {
+  e.preventDefault();
+  const input = $("#ask-input");
+  const q = input.value.trim();
+  if (!q) return;
+  if (state.signedOut || !state.user) { show("auth"); return; }
+  if (!aiEnabled) { state.askError = "الذكاء الاصطناعي مش متاح دلوقتي."; renderAsk(); return; }
+  if (state.askBusy) return;
+  state.askBusy = true; state.askError = ""; state.askAnswer = null;
+  renderAsk();
+  const btn = $("#ask-submit");
+  btn.disabled = true;
+  try {
+    const answer = await askDiscussion({
+      title: state.post?.title || "",
+      body: state.post?.body || "",
+      comments: state.comments,
+      question: q
+    });
+    state.askAnswer = answer;
+  } catch (ex) {
+    state.askError = ex?.message || "مش عارف أجاوب دلوقتي. جرّب تاني.";
+  } finally {
+    state.askBusy = false;
+    btn.disabled = false;
+    renderAsk();
+  }
+});
+
+function show(screen) {
+  state.screen = screen;
+  ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation",
+   "explore", "saved", "settings", "rooms", "room", "terms", "privacy"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+  $("#topbar-user").hidden = false;
+  $("#topbar-user").textContent = state.user
+    ? (state.user.displayName || state.user.email)
+    : "دخول";
+}
+
+function stopWatching() {
+  if (state.notifUnsub) { state.notifUnsub(); state.notifUnsub = null; }
+  if (state.voteUnsub) { try { state.voteUnsub(); } catch {} state.voteUnsub = null; }
+  state.unsubs.forEach((u) => { try { u(); } catch {} });
+  state.unsubs = [];
+}
+
+/* --------------------------------- auth --------------------------------- */
+on("#auth-form", "submit", async (e) => {
+  e.preventDefault();
+  const mode = $("#auth-mode").value;
+  const email = $("#auth-email").value.trim();
+  const pass = $("#auth-pass").value;
+  const name = $("#auth-name").value.trim();
+  const btn = $("#auth-submit");
+  const err = $("#auth-error");
+  err.textContent = "";
+  btn.disabled = true;
+  btn.textContent = "لحظة…";
+  try {
+    if (mode === "up") {
+      if (name.length < 2) throw new Error("اكتب اسمك الأول");
+      await signUp(email, pass, name);
+      // The mail is sent once at sign-up; the banner offers to send it again.
+      try { await sendVerification(); } catch (e) { console.error(e); }
+    } else {
+      await ensureUserDoc(await signIn(email, pass));
+    }
+  } catch (ex) {
+    err.textContent = friendlyAuthError(ex);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = mode === "up" ? "إنشاء حساب" : "دخول";
+  }
+});
+
+function friendlyAuthError(ex) {
+  const code = ex?.code || "";
+  if (code.includes("email-already-in-use")) return "الإيميل ده متسجل قبل كده، جرّب تدخل.";
+  if (code.includes("invalid-email")) return "الإيميل مش مظبوط.";
+  if (code.includes("weak-password")) return "الباسورد لازم ٦ حروف على الأقل.";
+  if (code.includes("invalid-credential") || code.includes("wrong-password") || code.includes("user-not-found"))
+    return "الإيميل أو الباسورد غلط.";
+  return ex?.message || "حصلت مشكلة، جرّب تاني.";
+}
+
+on("#auth-toggle", "click", () => {
+  const modeEl = $("#auth-mode");
+  const up = modeEl.value === "up";
+  modeEl.value = up ? "in" : "up";
+  $("#auth-name-row").hidden = up;
+  $("#auth-submit").textContent = up ? "دخول" : "إنشاء حساب";
+  $("#auth-toggle").textContent = up ? "معنديش حساب، أعمل واحد" : "عندي حساب، أدخل";
+  $("#auth-error").textContent = "";
+});
+
+on("#topbar-user", "click", () => {
+  if (!state.user) { show("auth"); return; }
+  openProfile(state.user.uid);
+});
+
+/* --------------------------------- feed --------------------------------- */
+// One like button, used on the feed card and on the discussion itself.
+function postLikeButton(post) {
+  const liked = (post.likedBy || []).includes(state.user?.uid);
+  const b = el("button", "like-btn" + (liked ? " liked" : ""));
+  b.type = "button";
+  b.innerHTML = SVG(ICON.heart, 13);
+  b.append(el("span", null, String(post.likeCount || 0)));
+  b.title = liked ? "شيل الإعجاب" : "أعجبني";
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (state.signedOut) { show("auth"); return; }
+    b.disabled = true;
+    try {
+      await setPostLike(post.id, !liked);
+      if (!liked && state.users[post.authorId]) {
+        notify(post.authorId, {
+          type: "like", targetId: post.id, postId: post.id, postTitle: post.title,
+          actorName: state.users[state.user.uid]?.displayName || ""
+        });
+      }
+    } catch (ex) { console.error(ex); }
+    finally { b.disabled = false; }
+  });
+  return b;
+}
+
+function renderFeed() {
+  const list = $("#feed-list");
+  list.innerHTML = "";
+  $("#fab-new").hidden = state.signedOut || Boolean(state.suspended);
+  renderSuspension();
+  if (state.signedOut) {
+    const banner = el("div", "card visitor");
+    banner.append(el("div", "post-title", "بتقرا كزائر"));
+    banner.append(el("div", "post-preview", "تقدر تفتح أي نقاش وتشوف الملخص والتعليقات. عشان تعلّق أو تعمل لايك أو تفتح نقاش، سجّل دخولك."));
+    const b = el("button", "btn", "دخول أو حساب جديد");
+    b.type = "button";
+    b.addEventListener("click", () => show("auth"));
+    banner.append(b);
+    list.append(banner);
+  }
+  if (!state.discussions.length) {
+    list.append(el("div", "empty", "لسه مفيش نقاش. ابدأ أول واحد."));
+    return;
+  }
+  state.discussions.filter((d) => !d.hidden).forEach((d) => {
+    const card = el("div", "post-card");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    const who = el("div", "author-row");
+    who.append(avatarFor(d.authorId, d.authorName));
+    const nm = el("span", "author-name", d.authorName || "مستخدم");
+    if (d.authorId && !state.users[d.authorId]) nm.append(el("span", "gone-tag", " · حساب محذوف"));
+    who.append(nm);
+    card.append(who);
+    if (d.communityId) {
+      const c = state.communities.find((x) => x.id === d.communityId);
+      if (c) {
+        const chip = el("span", "comm-chip", "مجتمع: " + (c.name || ""));
+        card.append(chip);
+      }
+    }
+    card.append(el("div", "post-title", d.title));
+    if (d.body) card.append(el("div", "post-preview", d.body));
+    const meta = el("div", "post-meta");
+    meta.append(postLikeButton(d));
+    if (d.kind === "poll") meta.append(el("span", "comm-chip", "استطلاع"));
+    if (!state.signedOut) meta.append(bookmarkButton(d));
+    meta.append(el("span", null, "·"));
+    meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
+    meta.append(el("span", null, "·"));
+    meta.append(el("span", null, timeAgo(d.lastActivityAt)));
+    card.append(meta);
+    card.addEventListener("click", () => openPost(d.id));
+    list.append(card);
+  });
+}
+
+function openComposer(communityId) {
+  $("#new-form").reset();
+  state.pollMode = false;
+  state.voice = null;
+  voiceStatus("", false);
+  $("#poll-fields").hidden = true;
+  $("#poll-toggle").setAttribute("aria-pressed", "false");
+  state.postCommunity = communityId || null;
+  $("#new-modal").hidden = false;
+  $("#new-title").focus();
+}
+on("#fab-new", "click", () => openComposer(null));
+on("#new-cancel", "click", () => { $("#new-modal").hidden = true; });
+on("#search-btn", "click", () => openSearch(state.screen));
+on("#search-back", "click", () => show(state.searchBack || "feed"));
+on("#search-input", "input", () => {
+  $("#search-clear").hidden = !$("#search-input").value;
+  clearTimeout(state.searchTimer);
+  state.searchTimer = setTimeout(renderSearch, 180);
+});
+on("#search-clear", "click", () => {
+  $("#search-input").value = "";
+  $("#search-clear").hidden = true;
+  renderSearch();
+  $("#search-input").focus();
+});
+on("#search-input", "search", () => renderSearch());
+on("#search-input", "keydown", (e) => { if (e.key === "Escape") { e.target.value = ""; renderSearch(); } });
+
+on("#new-form", "submit", async (e) => {
+  e.preventDefault();
+  const title = $("#new-title").value.trim();
+  const body = $("#new-body").value.trim();
+  if (!title) return;
+  const videoRaw = ($("#new-video") ? $("#new-video").value : "").trim();
+  const videoId = youtubeId(videoRaw);
+  if (videoRaw && !videoId) {
+    alert("اللينك ده مش لينك يوتيوب. حط لينك يوتيوب أو سيب الخانة فاضية.");
+    return;
+  }
+  const poll = state.pollMode
+    ? [1, 2, 3, 4].map((i) => $("#poll-o" + i).value.trim()).filter(Boolean)
+    : null;
+  if (state.pollMode && poll.length < 2) {
+    alert("الاستطلاع محتاج اختيارين على الأقل.");
+    return;
+  }
+  $("#new-submit").disabled = true;
+  try {
+    const id = await createDiscussion({
+      title, body, communityId: state.postCommunity,
+      kind: state.pollMode ? "poll" : "discussion", poll,
+      video: videoId ? { id: videoId, url: videoRaw } : null,
+      voice: state.voice || null
+    });
+    $("#new-modal").hidden = true;
+    openPost(id);
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أنشر النقاش");
+  } finally {
+    $("#new-submit").disabled = false;
+  }
+});
+
+on("#post-back", "click", () => {
+  stopWatching();
+  state.postId = null; state.post = null; state.comments = []; state.summary = null;
+  const back = state.postBack;
+  state.postBack = "feed";
+  if (back === "community" && state.communityId) openCommunity(state.communityId);
+  else show("feed");
+});
+
+/* ------------------------------ discussion ------------------------------ */
+function openPost(postId) {
+  if (state.screen && state.screen !== "post") state.postBack = state.screen;
+  stopWatching();
+  state.postId = postId;
+  state.post = null; state.comments = []; state.summary = null;
+  state.replyTo = null; state.highlight = new Set();
+  watchVotesFor(postId);
+  state.askAnswer = null; state.askBusy = false; state.askError = "";
+  const ap = $("#ask-panel"); if (ap) ap.innerHTML = "";
+  show("post");
+  $("#post-title").textContent = "…";
+  $("#post-body").textContent = "";
+  $("#post-stats").innerHTML = "";
+  $("#summary-panel").innerHTML = "";
+  $("#comments-list").innerHTML = "";
+  $("#composer").hidden = state.signedOut;
+  $("#visitor-note").hidden = !state.signedOut;
+
+  state.postLoaded = false;
+  state.unsubs.push(watchPost(postId, (p) => {
+    state.post = p;
+    state.postLoaded = true;
+    if (!p) {
+      $("#post-title").textContent = "النقاش ده اتحذف";
+      $("#post-body").textContent = "صاحبه شاله. مفيش حاجة تتعرض هنا.";
+      $("#post-stats").innerHTML = "";
+      $("#post-owner").innerHTML = "";
+      $("#composer").hidden = true;
+      $("#summary-panel").innerHTML = "";
+      $("#comments-list").innerHTML = "";
+      return;
+    }
+    $("#post-title").textContent = p.hidden ? "النقاش ده متخفي" : p.title;
+    $("#post-body").textContent = p.body || "";
+    renderStats();
+    renderOwnerBar();
+    renderSummary();
+    scheduleRefresh();
+  }));
+  state.unsubs.push(watchComments(postId, (cs) => {
+    state.comments = cs;
+    renderStats();
+    renderComments();
+    renderSummary();
+    scheduleRefresh();
+  }));
+  state.unsubs.push(watchSummary(postId, (s) => {
+    state.summary = s && s.data
+      ? { ...s.data, generatedAt: s.generatedAt ?? s.data.generatedAt, basedOnCount: s.basedOnCount ?? s.data.basedOnCount }
+      : null;
+    renderSummary();
+    scheduleRefresh();
+  }));
+}
+
+function participantCount() {
+  return new Set(state.comments.map((c) => c.authorId)).size;
+}
+
+function renderStats() {
+  const box = $("#post-stats");
+  box.innerHTML = "";
+  const mk = (icon, n, label) => {
+    const s = el("div", "stat");
+    s.innerHTML = SVG(icon, 12);
+    const b = el("b", null, String(n));
+    s.append(b, el("span", null, label));
+    return s;
+  };
+  const tools = $("#post-tools");
+  if (tools) {
+    tools.innerHTML = "";
+    if (state.post && !state.signedOut) tools.append(bookmarkButton(state.post));
+  }
+  renderVideo();
+  renderVoice();
+  renderSources();
+  if (state.post && state.post.kind === "poll") renderPoll();
+  box.append(mk(ICON.chat, state.comments.length, "تعليق"));
+  box.append(mk(ICON.people, participantCount(), "مشارك"));
+  if (state.post) box.append(postLikeButton(state.post));
+  $("#comments-title").textContent = `التعليقات (${state.comments.length})`;
+}
+
+/* ----- summary ----- */
+function renderOwnerBar() {
+  const box = $("#post-owner");
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || !state.user) return;
+  if (p.authorId !== state.user.uid) {
+    const rp = el("button", null, "إبلاغ عن النقاش");
+    rp.type = "button";
+    rp.addEventListener("click", () => openReport({
+      targetType: "post", targetId: p.id, targetOwnerId: p.authorId,
+      label: "إبلاغ عن النقاش: " + (p.title || "")
+    }));
+    box.append(rp);
+    return;
+  }
+  const edit = el("button", null, "تعديل النقاش");
+  edit.type = "button";
+  edit.addEventListener("click", () => {
+    $("#edit-post-title").value = p.title || "";
+    $("#edit-post-body").value = p.body || "";
+    $("#edit-post-error").textContent = "";
+    $("#edit-post-modal").hidden = false;
+  });
+  const del = el("button", "danger", "حذف النقاش");
+  del.type = "button";
+  del.addEventListener("click", async () => {
+    const n = state.comments.length;
+    const msg = n
+      ? `هيتشال النقاش و${n} تعليق معاه. مش ممكن ترجع بعده. متأكد؟`
+      : "هيتشال النقاش. مش ممكن ترجع بعده. متأكد؟";
+    if (!confirm(msg)) return;
+    del.disabled = true;
+    try {
+      await deletePost(p.id);
+      show("feed");
+    } catch (ex) {
+      alert(ex?.message || "الحذف فشل");
+    } finally { del.disabled = false; }
+  });
+  box.append(edit, del);
+}
+
+function srcButton(ids) {
+  const b = el("button", "src-btn");
+  b.type = "button";
+  b.innerHTML = SVG(ICON.source, 11) + `<span>${ids.length} مصدر</span>`;
+  b.addEventListener("click", (e) => { e.stopPropagation(); openSources(ids); });
+  return b;
+}
+
+// How many different people said it, and how much reaction it drew. Both are
+// counted from the comments, never taken from the model.
+function measureLine(item) {
+  const ids = item.commentIds || [];
+  // A summary stored before people were counted has no numbers of its own; say
+  // how many comments it rests on rather than showing a row of zeros.
+  if (typeof item.people !== "number") {
+    return ids.length === 1 ? "تعليق واحد" : `${ids.length} تعليقات`;
+  }
+  const people = item.people || 0;
+  const likes = item.likes || 0;
+  const bits = [`${people} ${people === 1 ? "شخص" : "أشخاص"}`];
+  if (likes > 0) bits.push(`${likes} لايك`);
+  return bits.join(" · ");
+}
+
+function pointRow(item, kind, rank) {
+  const row = el("div", "pt" + (kind ? " " + kind : ""));
+  if (rank != null) row.append(el("div", "rank", String(rank)));
+  const box = el("div", "pt-text");
+  box.append(el("div", null, item.text || ""));
+  box.append(el("div", "pt-measure", measureLine(item)));
+  row.append(box);
+  row.append(srcButton(item.commentIds || []));
+  row.append(el("span", "unverified", "مش متحقق منه"));
+  return row;
+}
+
+function section(kind, title, rows, total) {
+  const s = el("div", "sec " + kind);
+  const head = el("div", "sec-head");
+  head.append(el("span", "dot"));
+  head.append(el("h4", null, title));
+  if (total != null) head.append(el("span", "count", `${total}`));
+  s.append(head);
+  rows.forEach((r) => s.append(r));
+  return s;
+}
+
+function renderSummary() {
+  const panel = $("#summary-panel");
+  const count = state.comments.length;
+  const s = state.summary;
+  panel.innerHTML = "";
+
+  const head = el("div", "sum-head");
+  head.append(el("div", "sum-title", "ملخص النقاش بالذكاء الاصطناعي"));
+  const chip = el("div", "state");
+  if (!aiEnabled) { chip.textContent = "متوقف"; }
+  else if (state.generating) { chip.textContent = "بيتحدّث…"; chip.classList.add("busy"); }
+  else if (s) { chip.textContent = "محدّث"; chip.classList.add("live"); }
+  else { chip.textContent = "لسه"; }
+  head.append(chip);
+  panel.append(head);
+
+  const meta = el("div", "sum-meta");
+  if (s) {
+    const who = s.basedOnPeople ? ` من ${s.basedOnPeople} أشخاص` : "";
+    meta.textContent = `مبني على ${s.basedOnCount || 0} تعليق${who} · ${timeAgo(s.generatedAt)}`;
+  }
+  else meta.textContent = count < MIN_COMMENTS_FOR_SUMMARY
+    ? "لسه النقاش صغير"
+    : "بيتجهّز أول ملخص";
+  panel.append(meta);
+
+  if (!aiEnabled) {
+    panel.append(el("div", "sum-loading", "الملخص الذكي متوقف في النسخة المنشورة."));
+    return;
+  }
+
+  // too young to summarise: say so plainly, and show how close it is
+  const tooYoung = count < MIN_COMMENTS_FOR_SUMMARY || participantCount() < MIN_PARTICIPANTS_FOR_SUMMARY;
+  if (!s && tooYoung) {
+    const box = el("div", "sum-empty");
+    const dots = el("div", "dots");
+    for (let i = 0; i < MIN_COMMENTS_FOR_SUMMARY; i++) {
+      const d = el("i");
+      if (i < count) d.classList.add("on");
+      dots.append(d);
+    }
+    box.append(dots);
+    box.append(el("p", null, "الملخص بيبدأ لما يبقى فيه ٣ تعليقات من شخصين مختلفين على الأقل، عشان يبقى فيه كلام حقيقي يتلخص."));
+    const left = Math.max(0, MIN_COMMENTS_FOR_SUMMARY - count);
+    const voices = participantCount() < MIN_PARTICIPANTS_FOR_SUMMARY ? "ومحتاج كمان مشارك تاني" : "";
+    box.append(el("small", null, left ? `فاضل ${left} تعليق ${voices}`.trim() : "محتاج مشارك تاني عشان يبدأ"));
+    panel.append(box);
+    return;
+  }
+
+  if (!s) {
+    const box = el("div");
+    box.append(el("div", "skel"));
+    box.append(el("div", "skel", null));
+    box.style.width = "100%";
+    const last = el("div", "skel");
+    last.style.width = "60%";
+    box.append(last);
+    box.append(el("div", "sum-meta", "بنجمع الآراء ونرتّبها…"));
+    panel.append(box);
+    return;
+  }
+
+  // tabs
+  const tabs = el("div", "tabs");
+  [["fusha", "بالفصحى"], ["egyptian", "بالمصري"]].forEach(([key, label]) => {
+    const b = el("button", "tab" + (state.tab === key ? " active" : ""), label);
+    b.type = "button";
+    b.addEventListener("click", () => { state.tab = key; renderSummary(); });
+    tabs.append(b);
+  });
+  panel.append(tabs);
+
+  const active = s[state.tab] || s.fusha || {};
+  if (active.overview) panel.append(el("p", "sum-overview", active.overview));
+
+  panel.append((() => {
+    const h = el("div", "sum-hint");
+    h.innerHTML = SVG(ICON.source, 11);
+    h.append(el("span", null, "اضغط «مصدر» جنب أي نقطة تشوف التعليقات اللي اتبنت عليها."));
+    return h;
+  })());
+
+  if (s.topOpinions?.length) {
+    panel.append(section("repeat", "أكتر الآراء تكرارًا", s.topOpinions.slice(0, 4).map((o, i) =>
+      pointRow(o, null, i + 1)), s.topOpinions.length));
+  }
+  if (s.agreements?.length) {
+    panel.append(section("agree", "نقاط الاتفاق", s.agreements.map((a) => pointRow(a, "agree")), s.agreements.length));
+  }
+  let disagreements = s.disagreements || [];
+  if (!disagreements.length && s.clusters?.length) {
+    disagreements = s.clusters
+      .filter((c) => c.stance === "disagree")
+      .map((c) => ({ text: c.gist || (state.tab === "egyptian" ? c.labelEg : c.label), commentIds: c.commentIds, people: c.people, likes: c.likes }));
+  }
+  if (disagreements.length) {
+    panel.append(section("disagree", "نقاط الاختلاف", disagreements.map((a) => pointRow(a, "disagree")), disagreements.length));
+  }
+  if (s.clusters?.length) {
+    const rows = s.clusters.map((c) => {
+      const row = el("div", "pt");
+      const b = srcButton(c.commentIds);
+      const stance = el("span", "chip " + (c.stance === "agree" ? "for" : c.stance === "disagree" ? "against" : ""),
+        c.stance === "agree" ? "مؤيد" : c.stance === "disagree" ? "معارض" : "مختلط");
+      const wrap = el("div", "pt-text");
+      wrap.append(el("div", null, state.tab === "egyptian" ? c.labelEg : c.label));
+      if (c.gist) wrap.append(el("div", "cluster-gist", c.gist));
+      wrap.append(el("div", "pt-measure", measureLine(c)));
+      row.append(stance, wrap, b);
+      return row;
+    });
+    panel.append(section("cluster", "تعليقات متشابهة اتجمعت", rows, s.clusters.length));
+  }
+
+  // The three sections above already carry the substance. The raw point list is
+  // only a fallback for a summary that produced nothing else.
+  const hasSections = (s.topOpinions?.length || 0) + (s.agreements?.length || 0) +
+    (disagreements.length || 0) + (s.clusters?.length || 0);
+  if (!hasSections && active.points?.length) {
+    panel.append(section("repeat", "نقاط من الملخص", active.points.map((p) => pointRow(p)), active.points.length));
+  }
+
+  // Questions people asked that nobody answered. Shown only once a discussion
+  // has the minimum the spec asks for, three comments from two different people,
+  // and every question carries the comment that asked it.
+  const canShowQuestions = (s.basedOnCount || 0) >= 3 && (s.basedOnPeople || 0) >= 2;
+  if (canShowQuestions && s.openQuestions?.length) {
+    panel.append(section("question", "أسئلة محدش رد عليها",
+      s.openQuestions.map((q) => pointRow(q, "question")), s.openQuestions.length));
+  }
+
+  if (count > (s.basedOnCount || 0)) {
+    panel.append(el("div", "sum-stale", `في ${count - (s.basedOnCount || 0)} تعليق جديد، الملخص بيتحدّث لوحده خلال لحظات.`));
+  }
+
+  // What this panel is, and what it is not. Nobody should read a machine summary
+  // as a verdict on the discussion, so the limits are said out loud, with the
+  // time it was last built and a way to report it.
+  const foot = el("div", "sum-foot");
+  foot.append(el("div", "sum-limits",
+    "ده ملخص آلي مبني على كلام الناس في النقاش ده بس، مش حكم على النقاش ولا رأي الموقع. " +
+    "الأرقام بتتحسب من التعليقات نفسها، وأي نقطة تقدر تراجع مصادرها."));
+  if (s.generatedAt) {
+    const mins = Math.max(0, Math.round((Date.now() - s.generatedAt) / 60000));
+    const when = new Date(s.generatedAt);
+    const hh = String(when.getHours()).padStart(2, "0");
+    const mm = String(when.getMinutes()).padStart(2, "0");
+    const age = mins < 1 ? "دلوقتي" : mins < 60 ? `قبل ${mins} دقيقة` : `قبل ${Math.round(mins / 60)} ساعة`;
+    foot.append(el("div", "sum-updated", `آخر تحديث للملخص: ${age} · الساعة ${hh}:${mm}`));
+  }
+  const rep = el("button", "report-link", "الملخص مش دقيق؟ بلّغنا");
+  rep.type = "button";
+  rep.addEventListener("click", () => openReport({
+    targetType: "summary", targetId: state.postId, targetOwnerId: null,
+    label: "إبلاغ عن ملخص مش دقيق في النقاش: " + (state.post?.title || "")
+  }));
+  foot.append(rep);
+  panel.append(foot);
+}
+
+/* ----- comments ----- */
+function renderComments() {
+  const list = $("#comments-list");
+  list.innerHTML = "";
+  if (!state.comments.length) {
+    list.append(el("div", "empty", "مفيش تعليقات. كن أول واحد يقول رأيه."));
+    return;
+  }
+  const roots = state.comments.filter((c) => !c.parentId && !c.hidden);
+  const repliesOf = (id) => state.comments.filter((c) => c.parentId === id && !c.hidden);
+
+  const node = (c, isReply) => {
+    const wrap = el("div", "comment" + (isReply ? " reply" : "") + (state.highlight.has(c.id) ? " hl" : ""));
+    wrap.dataset.cid = c.id;
+    wrap.append(avatarFor(c.authorId, c.authorName));
+    const main = el("div", "c-main");
+    const top = el("div", "comment-top");
+    const ca = el("span", "comment-author", c.authorName || "مستخدم");
+    if (c.authorId && !state.users[c.authorId]) ca.append(el("span", "gone-tag", " · حساب محذوف"));
+    top.append(ca);
+    top.append(el("span", "comment-time", timeAgo(c.createdAt)));
+    main.append(top);
+    main.append(el("div", "comment-body", c.body));
+
+    const actions = el("div", "comment-actions");
+    const liked = (c.likedBy || []).includes(state.user?.uid);
+    const like = el("button", "act" + (liked ? " liked" : ""));
+    like.type = "button";
+    like.innerHTML = SVG(ICON.heart, 13);
+    like.append(el("span", null, String((c.likedBy || []).length)));
+    like.addEventListener("click", () => onLike(c, !liked));
+    actions.append(like);
+
+    const rb = el("button", "act");
+    rb.type = "button";
+    rb.innerHTML = SVG(ICON.reply, 13);
+    rb.append(el("span", null, "رد"));
+    rb.addEventListener("click", () => { if (state.signedOut) { show("auth"); return; } setReply(c); });
+    actions.append(rb);
+
+    if (state.user && c.authorId !== state.user.uid && !c.hidden) {
+      const rp = el("button", "report-link", "إبلاغ");
+      rp.type = "button";
+      rp.addEventListener("click", () => openReport({
+        targetType: "comment", targetId: state.postId + "/" + c.id, targetOwnerId: c.authorId,
+        label: "إبلاغ عن تعليق من " + (c.authorName || "مستخدم")
+      }));
+      actions.append(rp);
+    }
+
+    const mine = state.user && c.authorId === state.user.uid;
+    if (mine) {
+      const mini = el("div", "mini-actions");
+      const eb = el("button", null, "تعديل");
+      eb.type = "button";
+      eb.addEventListener("click", () => startCommentEdit(wrap, c));
+      const db = el("button", "danger", "حذف");
+      db.type = "button";
+      db.addEventListener("click", async () => {
+        if (!confirm(c.parentId ? "هيتشال الرد. متأكد؟" : "هيتشال التعليق وردوده. متأكد؟")) return;
+        db.disabled = true;
+        try {
+          const kids = state.comments.filter((x) => x.parentId === c.id);
+          for (const k of kids) await deleteComment(state.postId, k.id);
+          await deleteComment(state.postId, c.id);
+        } catch (ex) { alert(ex?.message || "الحذف فشل"); }
+        finally { db.disabled = false; }
+      });
+      mini.append(eb, db);
+      main.append(mini);
+    }
+
+    main.append(actions);
+    wrap.append(main);
+    return wrap;
+  };
+
+  roots.forEach((c) => {
+    list.append(node(c, false));
+    repliesOf(c.id).forEach((r) => list.append(node(r, true)));
+  });
+  renderSources();
+}
+
+function startCommentEdit(wrap, c) {
+  const body = wrap.querySelector(".comment-body");
+  if (!body || wrap.querySelector(".comment-edit")) return;
+  const ta = el("textarea", "comment-edit");
+  ta.value = c.body;
+  const save = el("button", "act", "حفظ");
+  save.type = "button";
+  const cancel = el("button", "act", "إلغاء");
+  cancel.type = "button";
+  const row = el("div", "mini-actions");
+  row.append(save, cancel);
+  body.replaceWith(ta);
+  ta.after(row);
+  cancel.addEventListener("click", () => renderComments());
+  save.addEventListener("click", async () => {
+    const v = ta.value.trim();
+    if (!v) return;
+    save.disabled = true;
+    try { await editComment(state.postId, c.id, v); }
+    catch (ex) { alert(ex?.message || "التعديل فشل"); }
+    finally { save.disabled = false; }
+  });
+}
+
+async function onLike(c, like) {
+  if (state.signedOut) { show("auth"); return; }
+  // liking a comment notifies its author, once per person per comment
+  if (state.pendingLikes.has(c.id)) return;
+  state.pendingLikes.add(c.id);
+  try {
+    await toggleLike(state.postId, c.id, like);
+  } catch (ex) {
+    console.error("like failed", ex);
+  } finally {
+    state.pendingLikes.delete(c.id);
+  }
+}
+
+function setReply(c) {
+  state.replyTo = c;
+  $("#reply-chip").hidden = false;
+  $("#reply-chip-text").textContent = `بترد على ${c.authorName || "مستخدم"}: ${c.body.slice(0, 36)}…`;
+  $("#comment-input").focus();
+}
+on("#reply-cancel", "click", () => {
+  state.replyTo = null;
+  $("#reply-chip").hidden = true;
+});
+on("#visitor-login", "click", () => show("auth"));
+
+on("#comment-form", "submit", async (e) => {
+  e.preventDefault();
+  const input = $("#comment-input");
+  const body = input.value.trim();
+  if (!body) return;
+  const btn = $("#comment-submit");
+  btn.disabled = true;
+  try {
+    const parent = state.replyTo;
+    const post = state.post;
+    const me = state.users[state.user?.uid]?.displayName || "";
+    await addComment(state.postId, {
+      body,
+      parentId: parent?.id || null,
+      rootId: parent ? (parent.rootId || parent.id) : null
+    });
+    if (post) {
+      const payload = {
+        postId: post.id, postTitle: post.title, body, actorName: me,
+        commentId: ""
+      };
+      if (parent && parent.authorId && parent.authorId !== state.user?.uid && state.users[parent.authorId]) {
+        notify(parent.authorId, { ...payload, type: "reply", targetId: parent.id });
+      } else if (post.authorId && post.authorId !== state.user?.uid && state.users[post.authorId]) {
+        notify(post.authorId, { ...payload, type: "comment", targetId: post.id });
+      }
+    }
+    input.value = "";
+    state.replyTo = null;
+    $("#reply-chip").hidden = true;
+    scheduleRefresh(6000);
+  } catch (ex) {
+    alert(ex?.message || "التعليق مبعتش");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* ----- sources ----- */
+function openSources(ids) {
+  state.highlight = new Set(ids);
+  renderComments();
+  const picked = ids.map((id) => state.comments.find((c) => c.id === id)).filter(Boolean);
+  const body = $("#source-sheet-body");
+  body.innerHTML = "";
+  body.append(el("div", "sheet-title", `التعليقات اللي اتبنت عليها النقطة`));
+  body.append(el("div", "sheet-sub", `${picked.length} تعليق`));
+  picked.forEach((c) => {
+    const card = el("div", "source-card");
+    card.append(avatarFor(c.authorId, c.authorName));
+    const m = el("div", "c-main");
+    m.append(el("div", "comment-author", c.authorName || "مستخدم"));
+    m.append(el("div", "comment-body", c.body));
+    card.append(m);
+    body.append(card);
+  });
+  $("#source-sheet").hidden = false;
+  const first = $(".comment.hl");
+  if (first) first.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+on("#source-sheet-close", "click", () => {
+  $("#source-sheet").hidden = true;
+  state.highlight = new Set();
+  renderComments();
+});
+
+/* ----- refresh ----- */
+let refreshTimer = null;
+let retryTimer = null;
+function scheduleRefresh(delay = 1500) {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => maybeRefresh(), delay);
+}
+
+async function maybeRefresh() {
+  if (!state.postId || state.generating) return;
+  if (!aiEnabled || state.signedOut) return;
+  const count = state.comments.length;
+  if (count < MIN_COMMENTS_FOR_SUMMARY) return;
+  if (participantCount() < MIN_PARTICIPANTS_FOR_SUMMARY) return;
+  const s = state.summary;
+  const based = s?.basedOnCount || 0;
+  if (count <= based) return;
+  // One model call is the expensive thing here, so a large discussion waits for
+  // two new comments before paying for another summary, and nothing regenerates
+  // more than once a minute.
+  // A discussion that lost comments needs a fresh summary too, otherwise the
+  // panel keeps describing a discussion that no longer exists.
+  const fresh = count - based;
+  if (fresh === 0) return;
+  const needed = fresh < 0 ? 0 : (count >= 12 ? 2 : 1);
+  if (fresh > 0 && fresh < needed) return;
+  const age = Date.now() - (s?.generatedAt || 0);
+  if (age < 60000) {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => maybeRefresh(), 60000 - age + 500);
+    return;
+  }
+  await runGeneration();
+}
+
+async function runGeneration() {
+  const postId = state.postId;
+  const comments = state.comments.slice();
+  state.generating = true;
+  renderSummary();
+  try {
+    await lockSummary(postId);
+  } catch {
+    state.generating = false;
+    renderSummary();
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => maybeRefresh(), 12000);
+    return;
+  }
+  try {
+    const result = await generateSummary({
+      title: state.post?.title || "",
+      body: state.post?.body || "",
+      comments
+    });
+    await saveSummary(postId, {
+      data: result, basedOnCount: comments.length,
+      generatedAt: result.generatedAt, model: result.model, postId
+    });
+  } catch (ex) {
+    console.error("summary failed", ex);
+    await releaseLock(postId).catch(() => {});
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => maybeRefresh(), 30000);
+  } finally {
+    state.generating = false;
+    renderSummary();
+  }
+}
+
+
+/* -------------------------------- profile -------------------------------- */
+function stopProfileWatch() {
+  state.punsubs.forEach((u) => { try { u(); } catch {} });
+  state.punsubs = [];
+  if (state._photoUnsub) { state._photoUnsub(); state._photoUnsub = null; }
+  if (state._coverUnsub) { state._coverUnsub(); state._coverUnsub = null; }
+  state._photoKey = null; state._coverKey = null;
+}
+
+// Subscribe to the big images only when the descriptor actually changes. The
+// feed and comments never touch these; they read the inline thumbnail.
+function ensureProfileMedia(u) {
+  const photoKey = u?.photo?.path || u?.photo?.inline || "";
+  const coverKey = u?.cover?.path || u?.cover?.inline || "";
+  if (state._photoKey !== photoKey) {
+    state._photoKey = photoKey;
+    if (state._photoUnsub) state._photoUnsub();
+    state._photoUnsub = storage.watch(u?.photo, (d) => {
+      state.profilePhoto = d;
+      const av = $("#profile-avatar");
+      if (d) { av.textContent = ""; av.style.backgroundImage = `url("${d}")`; }
+    });
+  }
+  if (state._coverKey !== coverKey) {
+    state._coverKey = coverKey;
+    if (state._coverUnsub) state._coverUnsub();
+    state._coverUnsub = storage.watch(u?.cover, (d) => {
+      state.profileCover = d;
+      $("#profile-cover").style.backgroundImage = d ? `url("${d}")` : "";
+    });
+  }
+}
+
+function openProfile(uid) {
+  if (!uid) return;
+  stopProfileWatch();
+  state.profileUid = uid;
+  state.profileUser = null; state.profileLoaded = false; state.profilePosts = [];
+  state.profilePhoto = null; state.profileCover = null;
+  state.followers = 0; state.following = 0;
+  show("profile");
+  renderProfile();
+  state.punsubs.push(watchUser(uid, (u) => { state.profileUser = u; state.profileLoaded = true; renderProfile(); }));
+  state._photoKey = null; state._coverKey = null;
+  state._photoUnsub = null; state._coverUnsub = null;
+  state.punsubs.push(watchUserPosts(uid, (rows) => { state.profilePosts = rows; renderProfile(); }));
+  state.punsubs.push(watchFollowers(uid, (ids) => { state.followers = ids.length; renderProfile(); }));
+  state.punsubs.push(watchFollowing(uid, (ids) => { state.following = ids.length; renderProfile(); }));
+  if (state.user && state.user.uid !== uid) {
+    state.punsubs.push(watchFollowing(state.user.uid, (ids) => {
+      state.myFollowing = new Set(ids); renderProfile();
+    }));
+  }
+}
+
+function profilePostCard(d) {
+  const card = el("div", "post-card");
+  card.setAttribute("role", "button");
+  card.tabIndex = 0;
+  card.append(el("div", "post-title", d.title));
+  if (d.body) card.append(el("div", "post-preview", d.body));
+  const meta = el("div", "post-meta");
+  meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
+  meta.append(el("span", null, "·"));
+  meta.append(el("span", null, timeAgo(d.createdAt || d.lastActivityAt)));
+  card.append(meta);
+  card.addEventListener("click", () => openPost(d.id));
+  return card;
+}
+
+function renderProfile() {
+  const u = state.profileUser || {};
+  const isMe = Boolean(state.user && state.user.uid === state.profileUid);
+  const missing = state.profileLoaded && !state.profileUser;
+  $("#profile-name").textContent = missing ? "حساب محذوف" : (u.displayName || "…");
+  $("#profile-handle").textContent = missing ? "" : (u.username ? "@" + u.username : "");
+  $("#profile-bio").textContent = missing
+    ? "الحساب ده مش موجود أو اتشال. نقاشاته لسه هنا."
+    : (u.bio || "");
+
+  const av = $("#profile-avatar");
+  const pic = state.profilePhoto || storage.thumbOf(u);
+  if (pic) { av.textContent = ""; av.style.backgroundImage = `url("${pic}")`; }
+  else {
+    av.textContent = (u.displayName || "؟").trim()[0] || "؟";
+    av.style.backgroundImage = "none";
+  }
+  ensureProfileMedia(u);
+  const cov = $("#profile-cover");
+  cov.style.backgroundImage = state.profileCover ? `url("${state.profileCover}")` : "";
+
+  const stats = $("#profile-stats");
+  stats.innerHTML = "";
+  const mk = (n, label) => { const s = el("div", "stat"); s.append(el("b", null, String(n)), el("span", null, label)); return s; };
+  stats.append(mk(state.profilePosts.length, "نقاش"), mk(state.followers, "متابع"), mk(state.following, "يتابع"));
+
+  const action = $("#profile-action");
+  action.hidden = missing;
+  const settingsBtn = $("#profile-settings");
+  if (settingsBtn) settingsBtn.hidden = !(isMe && state.user);
+  if (!state.user) {
+    action.textContent = "سجّل دخولك عشان تتابع";
+    action.className = "btn";
+    action.onclick = () => show("auth");
+  } else if (isMe) {
+    const sb = $("#profile-settings");
+    if (sb) sb.hidden = false;
+    action.textContent = "تعديل الحساب";
+    action.className = "btn ghost";
+    action.onclick = openEdit;
+  } else {
+    const following = state.myFollowing.has(state.profileUid);
+    action.textContent = following ? "إلغاء المتابعة" : "متابعة";
+    action.className = following ? "btn ghost" : "btn";
+    action.onclick = async () => {
+      action.disabled = true;
+      try {
+        await setFollow(state.profileUid, !following);
+        if (!following && state.users[state.profileUid]) {
+          notify(state.profileUid, {
+            type: "follow", targetId: state.profileUid, actorName: state.users[state.user.uid]?.displayName || ""
+          });
+        }
+      }
+      catch (ex) { console.error(ex); alert(ex?.message || "مش عارف"); }
+      finally { action.disabled = false; }
+    };
+  }
+
+  if (!isMe && state.user) {
+    const rp = el("button", "report-link", "إبلاغ عن الحساب");
+    rp.type = "button";
+    rp.addEventListener("click", () => openReport({
+      targetType: "profile", targetId: state.profileUid, targetOwnerId: state.profileUid,
+      label: "إبلاغ عن " + ((state.profileUser && state.profileUser.displayName) || "حساب")
+    }));
+    stats.append(rp);
+  }
+
+  if (isMe) {
+    const out = el("button", "link-btn", "تسجيل الخروج");
+    out.type = "button";
+    out.style.margin = "10px 4px 0";
+    out.addEventListener("click", async () => { stopProfileWatch(); stopWatching(); await signOutUser(); });
+    stats.append(out);
+  }
+
+  const list = $("#profile-posts");
+  list.innerHTML = "";
+  if (!state.profilePosts.length) list.append(el("div", "profile-empty", "لسه مفيش نقاشات من الشخص ده."));
+  state.profilePosts.forEach((d) => list.append(profilePostCard(d)));
+}
+
+on("#profile-back", "click", () => { stopProfileWatch(); show("feed"); });
+
+/* --------------------------------- editing ------------------------------- */
+function openEdit() {
+  if (!state.user) { show("auth"); return; }
+  const u = state.users[state.user.uid] || {};
+  $("#edit-name").value = u.displayName || state.user.displayName || "";
+  $("#edit-username").value = u.username || "";
+  $("#edit-bio").value = u.bio || "";
+  state.editPhoto = null; state.editCover = null;
+  const st = $("#edit-img-status");
+  st.textContent = ""; st.className = "img-status";
+  const av = $("#edit-avatar");
+  const pic = state.profilePhoto || storage.thumbOf(u);
+  if (pic) { av.textContent = ""; av.style.backgroundImage = `url("${pic}")`; }
+  else { av.textContent = (u.displayName || "؟")[0]; av.style.backgroundImage = "none"; }
+  $("#edit-error").textContent = "";
+  $("#edit-modal").hidden = false;
+}
+on("#edit-cancel", "click", () => { $("#edit-modal").hidden = true; });
+
+async function handlePick(input, kind) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const st = $("#edit-img-status");
+  st.className = "img-status";
+  st.textContent = "بنجهّز الصورة…";
+  try {
+    const res = await storage.preview(file, kind);
+    const limit = storage.LIMITS[kind];
+    if (!res.dataUrl || res.bytes > limit.maxBytes) {
+      st.className = "img-status bad";
+      st.textContent = `الصورة كبيرة أوي حتى بعد الضغط (${Math.round(res.bytes / 1024)} كيلوبايت) والحد ${limit.label}. جرّب صورة أبسط.`;
+      return;
+    }
+    if (kind === "photo") {
+      state.editPhoto = file;
+      const av = $("#edit-avatar");
+      av.textContent = ""; av.style.backgroundImage = `url("${res.dataUrl}")`;
+    } else {
+      state.editCover = file;
+    }
+    st.className = "img-status ok";
+    st.textContent = `${kind === "photo" ? "صورة البروفايل" : "صورة الغلاف"}: ${res.width}×${res.height} · ${Math.round(res.bytes / 1024)} كيلوبايت · جودة ${Math.round(res.quality * 100)}٪ من الحد ${limit.label}.`;
+  } catch {
+    st.className = "img-status bad";
+    st.textContent = "مش عارف أقرا الصورة دي.";
+  }
+}
+on("#edit-photo-file", "change", (e) => handlePick(e.target, "photo"));
+on("#edit-cover-file", "change", (e) => handlePick(e.target, "cover"));
+
+on("#edit-save", "click", async () => {
+  if (!state.user) return;
+  const uid = state.user.uid;
+  const name = $("#edit-name").value.trim();
+  const handle = $("#edit-username").value.trim().toLowerCase().replace(/^@/, "");
+  const bio = $("#edit-bio").value.trim();
+  const err = $("#edit-error");
+  err.textContent = "";
+  if (name.length < 2) { err.textContent = "الاسم لازم حرفين على الأقل."; return; }
+  if (handle && !/^[a-z0-9_]{3,20}$/.test(handle)) {
+    err.textContent = "اسم المستخدم: حروف إنجليزية صغيرة وأرقام و _ ، من ٣ لـ ٢٠ حرف.";
+    return;
+  }
+  const btn = $("#edit-save");
+  btn.disabled = true;
+  try {
+    const current = state.users[uid] || {};
+    const previous = (current.username || "").trim();
+    // The claim document decides ownership, so this is safe to repeat: it only
+    // fails when the handle genuinely belongs to someone else.
+    if (handle) {
+      try {
+        await claimUsername(handle);
+      } catch (ex) {
+        if (ex.code === "username-taken") { err.textContent = "اسم المستخدم ده محجوز، جرّب غيره."; return; }
+        throw ex;
+      }
+    }
+    const fields = { displayName: name, bio, username: handle || "" };
+    if (state.editPhoto) {
+      const pic = await storage.putProfilePhoto(uid, state.editPhoto);
+      fields.photo = pic.photo;
+      fields.thumb = pic.thumb;
+    }
+    if (state.editCover) fields.cover = await storage.put(uid, "cover", state.editCover);
+    await updateProfileFields(uid, fields);
+    if (previous && previous !== handle) {
+      try { await releaseUsername(previous); } catch (e) { console.warn("old handle kept", e); }
+    }
+    await setAuthName(name);
+    $("#edit-modal").hidden = true;
+    if (state.profileUid === uid) renderProfile();
+    renderFeed();
+  } catch (ex) {
+    err.textContent = ex?.message || "الحفظ فشل، جرّب تاني.";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* ------------------------------ notifications ---------------------------- */
+function notifText(n) {
+  const who = n.actorName || "حد";
+  if (n.type === "like") return `${who} عمل لايك على نقاشك${n.postTitle ? ": " + n.postTitle : ""}`;
+  if (n.type === "comment") return `${who} علّق على نقاشك${n.postTitle ? ": " + n.postTitle : ""}`;
+  if (n.type === "reply") return `${who} رد على تعليقك`;
+  if (n.type === "follow") return `${who} بقى يتابعك`;
+  return "تنبيه";
+}
+
+function renderBell() {
+  const bell = $("#bell");
+  bell.hidden = state.signedOut;
+  const c = $("#bell-count");
+  if (state.unread > 0) { c.hidden = false; c.textContent = state.unread > 9 ? "9+" : String(state.unread); }
+  else c.hidden = true;
+}
+
+function renderNotif() {
+  const list = $("#notif-list");
+  list.innerHTML = "";
+  if (!state.notifications.length) {
+    list.append(el("div", "empty", "مفيش تنبيهات لسه. أول ما حد يعمل لايك أو يعلّق أو يتابعك هتلاقيه هنا."));
+    return;
+  }
+  state.notifications.forEach((n) => {
+    const row = el("div", "notif" + (n.read ? "" : " unread"));
+    row.append(avatarFor(n.actorId, n.actorName));
+    const body = el("div", "notif-body");
+    body.append(el("div", "notif-text", notifText(n)));
+    body.append(el("div", "notif-time", timeAgo(n.createdAt)));
+    row.append(body);
+    row.addEventListener("click", () => openNotif(n));
+    list.append(row);
+  });
+}
+
+async function openNotif(n) {
+  if (!state.user) return;
+  if (!n.read) { try { await markNotificationRead(state.user.uid, n.id); } catch (e) { console.error(e); } }
+  if (n.type === "follow") { openProfile(n.actorId); return; }
+  if (n.postId) { openPost(n.postId); return; }
+  show("feed");
+}
+
+function watchMyNotifications() {
+  if (state.notifUnsub) { state.notifUnsub(); state.notifUnsub = null; }
+  if (!state.user) { state.notifications = []; state.unread = 0; renderBell(); return; }
+  state.notifUnsub = watchNotifications(state.user.uid, (rows) => {
+    state.notifications = rows;
+    state.unread = rows.filter((r) => !r.read).length;
+    renderBell();
+    if (state.screen === "notif") renderNotif();
+  });
+}
+
+on("#bell", "click", () => {
+  if (!state.user) { show("auth"); return; }
+  show("notif");
+  renderNotif();
+});
+on("#notif-back", "click", () => show("feed"));
+
+// edit the discussion you own
+on("#edit-post-cancel", "click", () => { $("#edit-post-modal").hidden = true; });
+on("#edit-post-form", "submit", async (e) => {
+  e.preventDefault();
+  const title = $("#edit-post-title").value.trim();
+  const body = $("#edit-post-body").value.trim();
+  const err = $("#edit-post-error");
+  err.textContent = "";
+  if (title.length < 3) { err.textContent = "العنوان قصير أوي."; return; }
+  const btn = $("#edit-post-save");
+  btn.disabled = true;
+  try {
+    await editPost(state.postId, { title, body });
+    $("#edit-post-modal").hidden = true;
+  } catch (ex) {
+    err.textContent = ex?.message || "التعديل فشل";
+  } finally { btn.disabled = false; }
+});
+
+/* --------------------------------- boot --------------------------------- */
+// The opening mark is decoration, never a gate: it goes as soon as the first
+// frame is ready, and is removed on a hard 700ms cap whatever happens.
+function hideSplash() {
+  const s = $("#splash");
+  if (!s || s.classList.contains("gone")) return;
+  s.classList.add("gone");
+  setTimeout(() => s.remove(), 400);
+}
+requestAnimationFrame(() => requestAnimationFrame(hideSplash));
+setTimeout(hideSplash, 700);
+
+watchAuth((user) => {
+  state.user = user;
+  state.signedOut = !user;
+  stopWatching();
+  if (!user) $("#auth-form").reset();
+  show("feed");
+  state.unsubs.push(watchDiscussions((rows, err) => {
+    if (err) { console.error(err); return; }
+    state.discussions = rows;
+    renderFeed();
+  }));
+  watchMyNotifications();
+  renderBell();
+  state.unsubs.push(watchCommunities((rows) => { state.communities = rows; if (state.screen === "communities") renderCommunities(); }));
+  state.unsubs.push(watchStories((rows) => { state.stories = rows; renderStories(); }));
+  state.unsubs.push(watchRooms((rows) => { state.rooms = rows; if (state.screen === "rooms") renderRooms(); }));
+  if (user) {
+    startMySession();
+    renderVerifyBanner();
+    state.unsubs.push(watchSessions(user.uid, (rows) => {
+      state.sessions = rows;
+      if (state.screen === "settings") renderSessions();
+    }));
+    state.unsubs.push(watchBookmarks(user.uid, (rows) => {
+      state.bookmarks = new Set(rows.map((r) => r.id));
+      if (state.screen === "saved") renderSaved();
+    }));
+    state.unsubs.push(watchPrefs(user.uid, (p) => {
+      state.prefs = p || {};
+      applyPrefs();
+      if (state.screen === "settings") renderSettings();
+    }));
+  } else {
+    state.bookmarks = new Set();
+    state.prefs = {};
+    state.sessions = [];
+    state.sessionId = null;
+    if (state.sessionTimer) { clearInterval(state.sessionTimer); state.sessionTimer = null; }
+    if (state.mySessionUnsub) { try { state.mySessionUnsub(); } catch {} state.mySessionUnsub = null; }
+    renderVerifyBanner();
+  }
+  state.unsubs.push(watchUsers((map) => {
+    state.users = map;
+    renderFeed();
+    if (state.screen === "post") { renderComments(); renderSources(); }
+    if (state.screen === "profile") renderProfile();
+  }));
+  // Moderation is a property of who is signed in, decided once per session.
+  // This callback also runs on sign-out, where there is no user at all, so
+  // everything below is guarded rather than assuming one.
+  checkOwner();
+  if (state.suspUnsub) { try { state.suspUnsub(); } catch {} state.suspUnsub = null; }
+  if (state.user) {
+    state.suspUnsub = watchSuspended(state.user.uid, (s) => { state.suspended = s; renderSuspension(); });
+  } else {
+    state.suspended = null;
+  }
+  renderSuspension();
+});
+
+/* ======================= stage C: saved discussions and polls ============= */
+function bookmarkButton(post) {
+  const on = state.bookmarks.has(post.id);
+  const b = el("button", "bookmark-btn" + (on ? " on" : ""));
+  b.type = "button";
+  b.innerHTML = SVG(on ? ICON.bookmarkFilled : ICON.bookmark, 15);
+  b.setAttribute("aria-pressed", on ? "true" : "false");
+  b.setAttribute("aria-label", on ? "شيل النقاش من المحفوظات" : "احفظ النقاش في المحفوظات");
+  b.title = on ? "شيل من المحفوظات" : "احفظ";
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (state.signedOut) { show("auth"); return; }
+    b.disabled = true;
+    const next = !state.bookmarks.has(post.id);
+    try {
+      await setBookmark(post.id, next);
+      if (next) state.bookmarks.add(post.id); else state.bookmarks.delete(post.id);
+      b.classList.toggle("on", next);
+      b.innerHTML = SVG(next ? ICON.bookmarkFilled : ICON.bookmark, 15);
+      b.setAttribute("aria-pressed", next ? "true" : "false");
+      b.setAttribute("aria-label", next ? "شيل النقاش من المحفوظات" : "احفظ النقاش في المحفوظات");
+      if (state.screen === "saved") openSaved();
+    } catch (ex) {
+      alert(ex?.message || "مش عارف أحفظ دلوقتي");
+    } finally { b.disabled = false; }
+  });
+  return b;
+}
+
+function pollView(post) {
+  const box = el("div", "poll-box");
+  const opts = (post.poll && post.poll.options) || [];
+  const counts = new Array(opts.length).fill(0);
+  state.votes.forEach((v) => {
+    const i = Number(v.optionIndex);
+    if (Number.isInteger(i) && i >= 0 && i < counts.length) counts[i]++;
+  });
+  const total = counts.reduce((a, b) => a + b, 0);
+  const mine = state.user ? state.votes.find((v) => v.uid === state.user.uid) : null;
+  box.append(el("div", "poll-title", "استطلاع رأي · صوت واحد لكل واحد، وتقدر تغيّره"));
+  opts.forEach((text, i) => {
+    const pct = total ? Math.round((counts[i] / total) * 100) : 0;
+    const row = el("button", "poll-opt" + (mine && Number(mine.optionIndex) === i ? " mine" : ""));
+    row.type = "button";
+    row.setAttribute("aria-label", `${text}: ${counts[i]} صوت، ${pct}%`);
+    row.append(el("span", "poll-bar"));
+    row.lastChild.style.width = pct + "%";
+    row.append(el("span", "poll-label", text));
+    row.append(el("span", "poll-num", `${counts[i]} · ${pct}%`));
+    row.addEventListener("click", async () => {
+      if (state.signedOut) { show("auth"); return; }
+      if (state.suspended) return;
+      row.disabled = true;
+      try { await castVote(post.id, i); } catch (ex) { alert(ex?.message || "الصوت مامشيش"); }
+      finally { row.disabled = false; }
+    });
+    box.append(row);
+  });
+  box.append(el("div", "poll-note",
+    `مجموع اللي صوّتوا: ${total}. النتيجة دي بتعبّر عن المشاركين بس، مش حكم على الصح والغلط.`));
+  return box;
+}
+
+function renderPoll() {
+  const box = $("#poll-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || p.kind !== "poll" || !p.poll || !(p.poll.options || []).length) { box.hidden = true; return; }
+  box.hidden = false;
+  box.append(pollView(p));
+  // the options are drawn as a plain block, so the box itself carries no border
+  box.className = "poll-host";
+}
+
+function openSaved() {
+  if (state.screen && state.screen !== "saved") state.savedBack = state.screen;
+  show("saved");
+  renderSaved();
+  fetchPostsByIds([...state.bookmarks]).then((rows) => { state.savedPosts = rows; if (state.screen === "saved") renderSaved(); });
+}
+
+function renderSaved() {
+  const list = $("#saved-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.user) { list.append(el("div", "empty", "سجّل دخولك عشان تحفظ نقاشات.")); return; }
+  const rows = state.savedPosts.filter((p) => state.bookmarks.has(p.id));
+  if (!rows.length) {
+    list.append(el("div", "empty", "لسه مفيش حاجة محفوظة. دوس علامة الحفظ في أي نقاش."));
+    return;
+  }
+  rows.forEach((d) => {
+    const card = el("div", "post-card");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    card.append(el("div", "post-title", d.title || ""));
+    if (d.body) card.append(el("div", "post-preview", d.body));
+    const meta = el("div", "post-meta");
+    meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
+    meta.append(el("span", null, "·"));
+    meta.append(el("span", null, timeAgo(d.lastActivityAt)));
+    meta.append(bookmarkButton(d));
+    card.append(meta);
+    card.addEventListener("click", () => openPost(d.id));
+    list.append(card);
+  });
+}
+
+/* ======================= stage D: explore ================================ */
+const STOP_AR = new Set(["هل", "في", "من", "على", "عن", "إيه", "ايه", "ولا", "أو", "او", "مع", "بس",
+  "اللي", "التي", "الذي", "ده", "دي", "هو", "هي", "كل", "بعد", "قبل", "لحد", "إلى", "الى", "ما", "لا",
+  "نعم", "أنا", "انا", "إحنا", "احنا", "هت", "كان", "كانت", "يكون", "مش", "أكتر", "اكتر", "أول", "اول"]);
+
+function openExplore() {
+  show("explore");
+  renderExplore();
+}
+
+function renderExplore() {
+  const box = $("#explore-body");
+  if (!box) return;
+  box.innerHTML = "";
+  const posts = state.discussions.filter((d) => !d.hidden);
+  const head = (t) => box.append(el("div", "explore-h", t));
+
+  head("الأكتر نقاشاً");
+  const most = [...posts].sort((a, b) => (b.commentCount || 0) - (a.commentCount || 0)).slice(0, 5);
+  if (!most.length) box.append(el("div", "empty", "لسه مفيش نقاشات."));
+  most.forEach((d) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, d.title || ""));
+    row.append(el("span", "num", `${d.commentCount || 0} تعليق`));
+    row.addEventListener("click", () => openPost(d.id));
+    box.append(row);
+  });
+
+  head("الأكتر إعجاباً");
+  const loved = [...posts].sort((a, b) => (b.likeCount || 0) - (a.likeCount || 0)).slice(0, 5);
+  if (!loved.length || !loved[0].likeCount) box.append(el("div", "empty", "لسه محدش عمل إعجاب."));
+  else loved.forEach((d) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, d.title || ""));
+    row.append(el("span", "num", `${d.likeCount || 0} إعجاب`));
+    row.addEventListener("click", () => openPost(d.id));
+    box.append(row);
+  });
+
+  head("مواضيع بتتكرر");
+  const counts = new Map();
+  posts.forEach((d) => {
+    String(d.title || "").split(/[\s،,.؟!?:؛()"']+/).forEach((w) => {
+      const t = w.replace(/^(ال|و|ب|ل|ف)/, "").trim();
+      if (t.length < 3 || STOP_AR.has(w) || STOP_AR.has(t)) return;
+      counts.set(t, (counts.get(t) || 0) + 1);
+    });
+  });
+  const topics = [...counts.entries()].filter(([, n]) => n > 1).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  if (!topics.length) box.append(el("div", "empty", "لسه مفيش مواضيع متكررة."));
+  else {
+    const wrap = el("div", null);
+    topics.forEach(([t, n]) => {
+      const chip = el("button", "topic-chip", `${t} · ${n}`);
+      chip.type = "button";
+      chip.setAttribute("aria-label", `ابحث عن ${t}`);
+      chip.addEventListener("click", () => {
+        const input = $("#search-input");
+        openSearch("explore");
+        input.value = t;
+        $("#search-clear").hidden = false;
+        renderSearch();
+      });
+      wrap.append(chip);
+    });
+    box.append(wrap);
+  }
+
+  head("مجتمعات ممكن تعجبك");
+  const comms = [...state.communities].sort((a, b) => (b.memberCount || 0) - (a.memberCount || 0)).slice(0, 5);
+  if (!comms.length) box.append(el("div", "empty", "لسه مفيش مجتمعات."));
+  comms.forEach((c) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, c.name || ""));
+    row.append(el("span", "num", `${c.memberCount || 0} عضو`));
+    row.addEventListener("click", () => openCommunity(c.id));
+    box.append(row);
+  });
+
+  head("ناس بتكتب كتير");
+  const byAuthor = new Map();
+  posts.forEach((d) => { if (d.authorId) byAuthor.set(d.authorId, (byAuthor.get(d.authorId) || 0) + 1); });
+  const people = [...byAuthor.entries()]
+    .filter(([uid]) => uid !== state.user?.uid)
+    .sort((a, b) => b[1] - a[1]).slice(0, 5);
+  if (!people.length) box.append(el("div", "empty", "لسه مفيش حد كتب."));
+  people.forEach(([uid, n]) => {
+    const row = el("button", "explore-row");
+    row.type = "button";
+    row.append(el("span", null, state.users[uid]?.displayName || "مستخدم"));
+    row.append(el("span", "num", `${n} نقاش`));
+    row.addEventListener("click", () => openProfile(uid));
+    box.append(row);
+  });
+}
+
+/* ======================= stage E: settings =============================== */
+function applyPrefs() {
+  const p = state.prefs || {};
+  const scale = Number(p.textScale) || 1;
+  document.documentElement.style.setProperty("--ui-scale", String(scale));
+  document.body.style.zoom = String(scale);
+  document.body.classList.toggle("no-motion", p.motion === false);
+  if (p.dialect === "fusha" || p.dialect === "egyptian") state.tab = p.dialect;
+  if (p.dialect && state.summary) renderSummary();
+}
+
+function openSettings() {
+  if (!state.user) { show("auth"); return; }
+  show("settings");
+  renderSettings();
+}
+
+function renderSettings() {
+  const box = $("#settings-body");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.prefs || {};
+  const row = (label, hint, control) => {
+    const r = el("div", "set-row");
+    const left = el("div", null);
+    left.append(el("div", "lbl", label));
+    if (hint) left.append(el("div", "hint", hint));
+    r.append(left, control);
+    box.append(r);
+    return r;
+  };
+  const save = async (patch) => {
+    state.prefs = { ...state.prefs, ...patch };
+    applyPrefs();
+    try { await savePrefs(state.user.uid, patch); } catch (ex) { console.error(ex); }
+  };
+
+  const dsel = el("select");
+  dsel.setAttribute("aria-label", "لهجة الملخص");
+  [["egyptian", "عامية مصرية"], ["fusha", "فصحى"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; dsel.append(o);
+  });
+  dsel.value = p.dialect || state.tab || "egyptian";
+  dsel.addEventListener("change", () => save({ dialect: dsel.value }));
+  row("لهجة الملخص", "الملخص بيتكتب باللهجة اللي تختارها.", dsel);
+
+  const tsel = el("select");
+  tsel.setAttribute("aria-label", "حجم الخط");
+  [["1", "عادي"], ["1.15", "كبير"], ["1.3", "أكبر"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; tsel.append(o);
+  });
+  tsel.value = String(p.textScale || 1);
+  tsel.addEventListener("change", () => save({ textScale: Number(tsel.value) }));
+  row("حجم الخط", "بيكبّر كل حاجة في الموقع، مش النص بس.", tsel);
+
+  const msel = el("select");
+  msel.setAttribute("aria-label", "الحركة");
+  [["1", "عادية"], ["0", "بدون حركة"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; msel.append(o);
+  });
+  msel.value = p.motion === false ? "0" : "1";
+  msel.addEventListener("change", () => save({ motion: msel.value === "1" }));
+  row("الحركة والانتقالات", "لو الحركة بتتعبك، اختار بدون حركة.", msel);
+
+  const nsel = el("select");
+  nsel.setAttribute("aria-label", "التنبيهات");
+  [["1", "مفتوحة"], ["0", "مقفولة"]].forEach(([v, t]) => {
+    const o = el("option", null, t); o.value = v; nsel.append(o);
+  });
+  nsel.value = p.notifications === false ? "0" : "1";
+  nsel.addEventListener("change", () => save({ notifications: nsel.value === "1" }));
+  row("التنبيهات", "لما حد يعلّق أو يعمل لايك أو يتابعك.", nsel);
+
+  const nameRow = el("div", "set-row");
+  const nl = el("div", null);
+  nl.append(el("div", "lbl", state.user.displayName || "من غير اسم"));
+  nl.append(el("div", "hint", "الاسم والصورة والباسورد في تعديل الحساب."));
+  const nb = el("button", "btn ghost", "تعديل الحساب");
+  nb.type = "button";
+  nb.addEventListener("click", () => openEdit());
+  nameRow.append(nl, nb);
+  box.append(nameRow);
+
+  renderSessions();
+  const out = el("button", "btn ghost", "تسجيل الخروج");
+  out.type = "button";
+  out.addEventListener("click", () => signOutUser());
+  box.append(out);
+  box.append(el("div", "poll-note",
+    "الإعدادات بتتحفظ على حسابك، ومحدش غيرك بيشوفها."));
+}
+
+on("#nav-explore", "click", () => openExplore());
+/* saved is opened from the المزيد sheet now */
+on("#explore-back", "click", () => show("feed"));
+on("#saved-back", "click", () => show(state.savedBack || "feed"));
+on("#settings-back", "click", () => { const back = state.profileUid ? "profile" : "feed"; show(back); if (back === "profile") renderProfile(); });
+on("#profile-settings", "click", () => openSettings());
+on("#poll-toggle", "click", () => {
+  state.pollMode = !state.pollMode;
+  $("#poll-fields").hidden = !state.pollMode;
+  $("#poll-toggle").setAttribute("aria-pressed", state.pollMode ? "true" : "false");
+});
+
+// The votes on the discussion that is open. One listener, replaced each time a
+// discussion is opened, so a poll's tally is always the live one.
+function watchVotesFor(postId) {
+  if (state.voteUnsub) { try { state.voteUnsub(); } catch {} state.voteUnsub = null; }
+  state.votes = [];
+  state.voteUnsub = watchVotes(postId, (rows) => {
+    state.votes = rows;
+    if (state.screen === "post" && state.postId === postId) renderPoll();
+  });
+}
+
+/* ======================= stage G: moderation tools ======================= */
+on("#mod-filter", "change", (e) => { state.modFilter = e.target.value; renderModeration(); });
+on("#mod-days", "change", (e) => { state.modDays = Number(e.target.value) || 0; });
+
+function modlogRow(m) {
+  const row = el("div", "mod-log-row");
+  row.append(el("div", null, `${m.action || ""} · ${m.target || ""}`));
+  if (m.note) row.append(el("div", null, m.note));
+  row.append(el("div", "t", timeAgo(m.at)));
+  return row;
+}
+
+function renderModlog() {
+  const box = $("#mod-log");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.modlog.length) { box.append(el("div", "empty", "لسه مفيش إجراءات.")); return; }
+  state.modlog.slice(0, 20).forEach((m) => box.append(modlogRow(m)));
+}
+
+// The suspension button now asks how long, and every action leaves a line in
+// the log, so a decision can be reviewed later instead of remembered.
+const _suspendBase = suspendUser;
+async function suspendWithDuration(uid, reason) {
+  const days = Number(state.modDays) || 0;
+  try {
+    await suspendUserFor(uid, reason, days);
+    await logMod(days ? `إيقاف ${days} يوم` : "إيقاف دائم", uid, reason);
+  } catch (ex) {
+    // fall back to the plain suspension if the timed one is refused
+    await _suspendBase(uid, reason);
+    await logMod("إيقاف", uid, reason).catch(() => {});
+  }
+}
+
+/* ======================= stage H: the owner's backup ==================== */
+// One file the owner keeps. It is built in the browser from what the rules let
+// him read, so there is no server, no storage bill and nothing to configure.
+async function downloadBackup() {
+  const btn = $("#mod-backup");
+  if (btn) { btn.disabled = true; btn.textContent = "بنجهّز النسخة…"; }
+  try {
+    const data = await exportEverything();
+    const text = JSON.stringify(data, null, 1);
+    const blob = new Blob([text], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    a.href = url;
+    a.download = `wasla-backup-${stamp}.json`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    const box = $("#mod-counts");
+    if (box) box.textContent =
+      `النسخة اتاخدت: ${data.counts.posts} نقاش · ${data.counts.comments} تعليق · ${data.counts.users} حساب · ${data.counts.communities} مجتمع.`;
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أجهّز النسخة");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "نسخة احتياطية"; }
+  }
+}
+on("#mod-backup", "click", () => downloadBackup());
+
+/* ======================= a YouTube video in a discussion ================= */
+// The video is never hosted here: the discussion keeps YouTube's own player, so
+// there is no storage and no bandwidth to pay for. Anything that is not a
+// YouTube link is refused rather than embedded as a guess.
+function youtubeId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m = s.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|live\/))([A-Za-z0-9_-]{6,20})/);
+  if (m) return m[1];
+  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+  return "";
+}
+
+function renderVideo() {
+  const box = $("#video-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || !p.video || !p.video.id) { box.hidden = true; return; }
+  box.hidden = false;
+  const f = document.createElement("iframe");
+  f.src = "https://www.youtube-nocookie.com/embed/" + encodeURIComponent(p.video.id);
+  f.title = "فيديو يوتيوب في النقاش: " + (p.title || "");
+  f.setAttribute("allowfullscreen", "");
+  f.setAttribute("loading", "lazy");
+  f.setAttribute("allow", "accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture");
+  f.referrerPolicy = "strict-origin-when-cross-origin";
+  box.append(f);
+}
+
+/* ======================= stories: text, 24 hours ========================= */
+function renderStories() {
+  const strip = $("#stories-strip");
+  if (!strip) return;
+  strip.innerHTML = "";
+  const rows = state.stories || [];
+  if (!rows.length && state.signedOut) { strip.hidden = true; return; }
+  strip.hidden = false;
+  if (!state.signedOut) {
+    const add = el("button", "story");
+    add.type = "button";
+    add.setAttribute("aria-label", "انشر قصة جديدة");
+    const ring = el("div", "ring", "+");
+    ring.style.background = "var(--surface-2)";
+    ring.style.color = "var(--accent)";
+    add.append(ring, el("div", "who", "قصتك"));
+    add.addEventListener("click", () => { $("#story-modal").hidden = false; $("#story-text").focus(); });
+    strip.append(add);
+  }
+  rows.slice(0, 12).forEach((s) => {
+    const b = el("button", "story");
+    b.type = "button";
+    b.setAttribute("aria-label", "قصة " + (s.authorName || "مستخدم"));
+    const ring = el("div", "ring", (s.authorName || "؟").trim()[0] || "؟");
+    ring.style.background = s.color || "#7c3aed";
+    b.append(ring, el("div", "who", s.authorName || "مستخدم"));
+    b.addEventListener("click", () => openStory(s));
+    strip.append(b);
+  });
+}
+
+function openStory(s) {
+  const view = el("div", "story-view");
+  view.style.background = "rgba(6,4,12,.86)";
+  const card = el("div", "story-card");
+  card.style.background = s.color || "#7c3aed";
+  card.append(el("div", null, s.text || ""));
+  const meta = el("div", "meta", (s.authorName || "مستخدم") + " · " + timeAgo(s.createdAt));
+  card.append(meta);
+  const close = el("button", "story-close", "×");
+  close.type = "button";
+  close.setAttribute("aria-label", "اقفل القصة");
+  close.addEventListener("click", () => view.remove());
+  view.addEventListener("click", (e) => { if (e.target === view) view.remove(); });
+  view.append(card, close);
+  document.body.append(view);
+}
+
+on("#story-cancel", "click", () => { $("#story-modal").hidden = true; });
+on("#story-save", "click", async () => {
+  const text = $("#story-text").value.trim();
+  if (!text) return;
+  const btn = $("#story-save");
+  btn.disabled = true;
+  try {
+    await addStory({ text, color: $("#story-color").value });
+    $("#story-modal").hidden = true;
+    $("#story-text").value = "";
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أنشر القصة");
+  } finally { btn.disabled = false; }
+});
+
+/* ======================= live text rooms ================================ */
+function openRooms() {
+  show("rooms");
+  renderRooms();
+}
+
+function renderRooms() {
+  const list = $("#rooms-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.rooms.length) { list.append(el("div", "empty", "لسه مفيش غرف. افتح أول واحدة.")); return; }
+  state.rooms.forEach((r) => {
+    const card = el("div", "post-card");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    card.append(el("div", "post-title", r.name || "غرفة"));
+    if (r.topic) card.append(el("div", "post-preview", r.topic));
+    const meta = el("div", "post-meta");
+    meta.append(el("span", null, r.closed ? "مقفولة" : "مفتوحة"));
+    meta.append(el("span", null, "·"));
+    meta.append(el("span", null, timeAgo(r.lastAt)));
+    card.append(meta);
+    card.addEventListener("click", () => openRoom(r.id));
+    list.append(card);
+  });
+}
+
+function stopRoomWatching() {
+  state.roomUnsubs.forEach((u) => { try { u(); } catch {} });
+  state.roomUnsubs = [];
+}
+
+function openRoom(id) {
+  stopRoomWatching();
+  state.roomId = id; state.room = null; state.roomMessages = [];
+  show("room");
+  renderRoom();
+  state.roomUnsubs.push(watchRoom(id, (r) => { state.room = r; renderRoom(); }));
+  state.roomUnsubs.push(watchRoomMessages(id, (m) => { state.roomMessages = m; renderRoomMessages(); }));
+}
+
+function renderRoom() {
+  const r = state.room;
+  if (!r) return;
+  $("#room-name").textContent = r.name || "غرفة";
+  $("#room-topic").textContent = r.topic || "";
+  const meta = $("#room-meta");
+  meta.innerHTML = "";
+  meta.append(el("span", "comm-pill", r.closed ? "مقفولة" : "شغالة دلوقتي"));
+  meta.append(el("span", null, "فتحها " + (r.ownerName || "مستخدم")));
+  if (state.user && (state.user.uid === r.ownerId || state.isOwner)) {
+    const t = el("button", "btn ghost", r.closed ? "افتحها تاني" : "اقفل الغرفة");
+    t.type = "button";
+    t.addEventListener("click", async () => {
+      t.disabled = true;
+      try { await setRoomClosed(r.id, !r.closed); }
+      catch (ex) { alert(ex?.message || "مش عارف أغيّر حالة الغرفة"); }
+      finally { t.disabled = false; }
+    });
+    meta.append(t);
+  }
+  const form = $("#room-form");
+  if (form) {
+    const canWrite = Boolean(state.user) && !r.closed && !state.suspended;
+    $("#room-input").disabled = !canWrite;
+    $("#room-send").disabled = !canWrite;
+  }
+}
+
+function renderRoomMessages() {
+  const box = $("#room-messages");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.roomMessages.length) { box.append(el("div", "empty", "لسه مفيش كلام في الغرفة.")); return; }
+  state.roomMessages.forEach((m) => {
+    const row = el("div", "room-msg");
+    row.append(el("div", "who", (m.authorName || "مستخدم") + " · " + timeAgo(m.createdAt)));
+    row.append(el("div", "body", m.text || ""));
+    box.append(row);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+/* rooms are opened from the المزيد sheet now */
+on("#rooms-back", "click", () => show("feed"));
+on("#room-back", "click", () => { stopRoomWatching(); state.roomId = null; state.room = null; openRooms(); });
+on("#room-new", "click", () => { $("#room-modal").hidden = false; $("#room-name-in").focus(); });
+on("#room-cancel", "click", () => { $("#room-modal").hidden = true; });
+on("#room-save", "click", async () => {
+  const name = $("#room-name-in").value.trim();
+  const topic = $("#room-topic-in").value.trim();
+  if (name.length < 2) return;
+  const btn = $("#room-save");
+  btn.disabled = true;
+  try {
+    const id = await createRoom({ name, topic });
+    $("#room-modal").hidden = true;
+    $("#room-name-in").value = ""; $("#room-topic-in").value = "";
+    openRoom(id);
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أفتح الغرفة");
+  } finally { btn.disabled = false; }
+});
+on("#room-form", "submit", async (e) => {
+  e.preventDefault();
+  const input = $("#room-input");
+  const text = input.value.trim();
+  if (!text || !state.roomId) return;
+  input.value = "";
+  try { await sendRoomMessage(state.roomId, text); }
+  catch (ex) { alert(ex?.message || "الرسالة مامشيت"); }
+});
+
+/* ======================= what people cited, unverified ================== */
+// The reader judges, not the model. Every link someone wrote in the comments is
+// listed as theirs, with the site it points to, and marked as not checked.
+function citedSources() {
+  const seen = new Map();
+  const re = /(https?:\/\/[^\s<>"'()]+)/g;
+  state.comments.forEach((c) => {
+    const found = String(c.body || "").match(re) || [];
+    found.forEach((raw) => {
+      const url = raw.replace(/[.,،؛)\]]+$/, "");
+      if (url.length > 400) return;
+      if (seen.has(url)) return;
+      let host = "";
+      try { host = new URL(url).hostname.replace(/^www\./, ""); } catch { return; }
+      seen.set(url, { url, host, by: c.authorName || "مستخدم", id: c.id });
+    });
+  });
+  return [...seen.values()].slice(0, 8);
+}
+
+function renderSources() {
+  const box = $("#sources-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const rows = citedSources();
+  if (!rows.length) { box.hidden = true; return; }
+  box.hidden = false;
+  box.append(el("div", "h", "مصادر ذكرها الناس في النقاش"));
+  box.append(el("div", "sub", "دي لينكات كتبها المشاركين نفسهم. إحنا عرضناها زي ما هي ومن غير ما نتأكد منها، والحكم ليك."));
+  rows.forEach((s) => {
+    const a = document.createElement("a");
+    a.href = s.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer nofollow";
+    a.textContent = s.url.replace(/^https?:\/\//, "").slice(0, 70);
+    a.setAttribute("aria-label", "مصدر من " + s.by + ": " + s.host);
+    const host = el("span", "host", " · " + s.host + " · من " + s.by);
+    const wrap = el("div", null);
+    wrap.append(a, host);
+    box.append(wrap);
+  });
+}
+
+/* ======================= a voice note in a discussion ==================== */
+// Recording stops itself at sixty seconds. Anything longer is refused, never
+// quietly cut, because a trimmed recording would be a different statement.
+let recorder = null;
+let recChunks = [];
+let recStart = 0;
+let recTimer = null;
+let recSeconds = 0;
+
+function voiceStatus(text, show = true) {
+  const box = $("#voice-status");
+  if (!box) return;
+  box.textContent = text || "";
+  box.hidden = !show;
+}
+
+function stopRecordingTracks() {
+  if (recorder) {
+    try { recorder.stream.getTracks().forEach((t) => t.stop()); } catch {}
+  }
+}
+
+async function startRecording() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    voiceStatus("الجهاز أو المتصفح ده مش بيسجّل صوت.");
+    return;
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  recChunks = [];
+  recorder = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "" });
+  recorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
+  recorder.onstop = async () => {
+    clearInterval(recTimer);
+    recTimer = null;
+    const secs = Math.max(1, Math.round((Date.now() - recStart) / 1000));
+    recSeconds = secs;
+    stopRecordingTracks();
+    $("#voice-rec").classList.remove("recording");
+    $("#voice-rec").setAttribute("aria-pressed", "false");
+    $("#voice-rec").textContent = "سجّل صوتك";
+    if (secs > 60) {
+      state.voice = null;
+      voiceStatus("التسجيل كان " + secs + " ثانية، والحد دقيقة. اتمسح، سجّل تاني.");
+      return;
+    }
+    voiceStatus("بنرفع التسجيل…");
+    try {
+      const blob = new Blob(recChunks, { type: recorder.mimeType || "audio/webm" });
+      const out = await storage.putVoice(state.user.uid, blob, secs);
+      state.voice = out;
+      voiceStatus("التسجيل جاهز: " + secs + " ثانية. هيترفق بالنقاش.");
+    } catch (ex) {
+      state.voice = null;
+      voiceStatus(ex?.message || "الرفع مامشيش.");
+    }
+  };
+  recorder.start();
+  recStart = Date.now();
+  $("#voice-rec").classList.add("recording");
+  $("#voice-rec").setAttribute("aria-pressed", "true");
+  $("#voice-rec").textContent = "إيقاف التسجيل";
+  voiceStatus("بنسجّل… ٠ ثانية من ٦٠");
+  recTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - recStart) / 1000);
+    voiceStatus("بنسجّل… " + s + " ثانية من ٦٠");
+    if (s >= 60 && recorder && recorder.state === "recording") recorder.stop();
+  }, 500);
+}
+
+on("#voice-rec", "click", async () => {
+  if (!state.user) { show("auth"); return; }
+  if (recorder && recorder.state === "recording") { recorder.stop(); return; }
+  try { await startRecording(); }
+  catch (ex) { voiceStatus("مفيش إذن للتسجيل من المتصفح."); }
+});
+
+function renderVoice() {
+  const box = $("#voice-box");
+  if (!box) return;
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || !p.voice || !p.voice.url) { box.hidden = true; return; }
+  box.hidden = false;
+  box.append(el("div", "h", "تسجيل صوتي · " + (p.voice.secs || 0) + " ثانية · من صاحب النقاش"));
+  const a = document.createElement("audio");
+  a.controls = true;
+  a.preload = "none";
+  a.src = p.voice.url;
+  a.setAttribute("aria-label", "تسجيل صوتي في النقاش");
+  box.append(a);
+}
+
+/* ======================= translation, on demand only ==================== */
+// Nothing is translated until someone asks, and what comes back is shown as a
+// translation of the discussion, never as the author's own words.
+on("#tr-btn", "click", async () => {
+  const btn = $("#tr-btn");
+  const box = $("#tr-box");
+  if (!state.post) return;
+  const target = ($("#tr-target") && $("#tr-target").value) || "en";
+  btn.disabled = true;
+  btn.textContent = "بنترجم…";
+  try {
+    const source = [state.post.title, state.post.body].filter(Boolean).join("\n\n");
+    const out = await translateText({ text: source, target });
+    box.hidden = false;
+    box.innerHTML = "";
+    box.append(el("div", "h",
+      "ترجمة آلية " + (target === "en" ? "إلى الإنجليزية" : "إلى العربية") + " · مش كلام صاحب النقاش"));
+    box.append(el("div", "t", out));
+  } catch (ex) {
+    box.hidden = false;
+    box.innerHTML = "";
+    box.append(el("div", "h", "الترجمة مامشيت"));
+    box.append(el("div", "t", ex?.message || "جرّب تاني."));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "ترجم النقاش";
+  }
+});
+
+/* The brand mark is his phoenix. If the picture cannot load for any reason the
+   header shows the letter instead of a broken image, and says so to a reader. */
+(function brandFallback() {
+  const box = $("#brand-mark");
+  if (!box) return;
+  const img = box.querySelector("img");
+  if (!img) return;
+  img.addEventListener("error", () => {
+    box.classList.add("fallback");
+    box.textContent = "ع";
+    box.setAttribute("role", "img");
+    box.setAttribute("aria-label", "شعار WASLA");
+  });
+})();
+
+/* ======================= the rest of the tabs, behind المزيد ============ */
+on("#nav-more", "click", () => {
+  const mod = $("#more-mod");
+  if (mod) mod.hidden = !state.isOwner;
+  $("#more-modal").hidden = false;
+});
+on("#more-close", "click", () => { $("#more-modal").hidden = true; });
+on("#more-explore", "click", () => { $("#more-modal").hidden = true; openExplore(); });
+on("#more-rooms", "click", () => { $("#more-modal").hidden = true; openRooms(); });
+on("#more-saved", "click", () => { $("#more-modal").hidden = true; openSaved(); });
+on("#more-mod", "click", () => { $("#more-modal").hidden = true; openModeration(); });
+
+/* ======================= the pre-launch gate ============================= */
+// 1. Terms and privacy, as a draft he has to read before they go live.
+const LEGAL = {
+  terms: [
+    ["مسودة للمراجعة", "النص ده مسودة كتبها فريق البناء، ومحتاج مراجعة صاحب الموقع قبل ما يبقى نهائي. أي حاجة هنا مش استشارة قانونية."],
+    ["الخدمة", "WASLA منصة نقاشات. تقدر تقرا كزائر، وتحتاج حساب عشان تنشر أو تعلّق أو تبعت رسالة."],
+    ["حسابك", "انت مسؤول عن الباسورد وعن كل حاجة تتحصل من حسابك. الاسم اللي بتكتبه والصور اللي بتحطها مسؤوليتك."],
+    ["اللي ممنوع", "ممنوع التهديد، والكراهية، والتحرش، ونشر بيانات حد من غير إذنه، والإعلانات المتخفية، وأي محتوى مخالف للقانون. ممنوع كمان استخدام آلي لجمع المحتوى أو إغراق الموقع."],
+    ["المحتوى بتاعك", "انت بتحتفظ بملكية كلامك. لما تنشر، انت بتدّي المنصة حق إنها تعرضه وبتخزنه عشان تشتغل الخدمة، وده بس."],
+    ["الإشراف", "صاحب الموقع يقدر يخفي محتوى أو يشيله أو يوقف حساب، بسبب مكتوب ومسجّل. الإيقاف ممكن يكون لمدة أو دائم."],
+    ["الذكاء الاصطناعي", "الملخصات والأسئلة والترجمة بتتولد آليًا من كلام المشاركين. مش أحكام، ومش آراء المنصة، وممكن تغلط. المصادر بتتعرض عشان تراجعها بنفسك."],
+    ["الاستطلاعات", "نتايج التصويت بتعبّر عن اللي شاركوا بس، مش عن كل الناس، ومش معناها إن الرأي الأكتر صح."],
+    ["إيقاف الخدمة", "المنصة ممكن تتغير أو تتوقف. بنحاول ننبه قبل أي حاجة كبيرة، لكن مفيش ضمان إن الخدمة هتفضل شغالة للأبد."],
+    ["التواصل", "أي شكوى أو طلب بيتبعت من شاشة الإبلاغات جوه الموقع، وبتوصل لصاحب الموقع."]
+  ],
+  privacy: [
+    ["مسودة للمراجعة", "النص ده مسودة، ومحتاج مراجعة صاحب الموقع قبل النشر. مش استشارة قانونية."],
+    ["إيه اللي بنجمعه", "الإيميل والباسورد (الباسورد مشفّر ومحدش بيشوفه)، والاسم اللي تختاره، والصورة لو حطيتها، والنقاشات والتعليقات واللايكات والرسائل اللي بتكتبها، والتصويتات، والإبلاغات اللي بتبعتها، وبيانات تقنية بسيطة زي نوع الجهاز ووقت آخر ظهور."],
+    ["إيه اللي بيبان للناس", "اسمك وصورتك ونقاشاتك وتعليقاتك وردودك ولايكاتك وتصويتاتك في الاستطلاعات، وأي حاجة تنشرها في مجتمع. القصص بتختفي بعد ٢٤ ساعة."],
+    ["إيه اللي بيبقى خاص", "الرسائل الخاصة بتشوفها انت والطرف التاني بس، والإبلاغات بيشوفها صاحب الموقع بس، والمحفوظات والإعدادات والجلسات بتاعتك انت بس. لو مسحت رسالة «من عندك»، بتختفي من شاشتك وبتفضل عند الطرف التاني."],
+    ["الذكاء الاصطناعي", "لما تطلب ملخص أو سؤال أو ترجمة، بيتبعت نص النقاش لخدمة Gemini من جوجل عشان ترد. مش بيتبعت إيميلك ولا باسوردك. الردود بتتخزن مع النقاش عشان تظهر لكل اللي بيقرا."],
+    ["الصور والصوت", "الصور والتسجيلات بتترفع لـCloudinary، والملفات بتتصغّر على جهازك قبل الرفع. الصوت محدود بدقيقة."],
+    ["مين بيشوف بياناتك", "محدش بيبيع بياناتك. مفيش إعلانات موجهة. الخدمات اللي بتشتغل معانا هي Firebase من جوجل للتخزين والدخول، وGemini للذكاء الاصطناعي، وCloudinary للصور والصوت."],
+    ["مدة الاحتفاظ", "بنحتفظ بالمحتوى طول ما الحساب موجود. القصص بتختفي بعد ٢٤ ساعة، والإشعارات بتتشال لما تقراها."],
+    ["حذف حسابك", "تقدر تطلب حذف حسابك من شاشة الإعدادات. الحذف بيشيل حساب الدخول وبياناتك الشخصية. نقاشاتك وتعليقاتك ممكن تفضل معروضة من غير اسمك، لأنها بقت جزء من نقاش ناس تانية، ولو عايز تشيلها كلها اكتب ده في الطلب."],
+    ["حقوقك", "تقدر تطلب نسخة من بياناتك، أو تصححها، أو تطلب حذفها، من شاشة الإبلاغات أو من الإعدادات."],
+    ["الأطفال", "المنصة مش للأطفال تحت ١٣ سنة."]
+  ]
+};
+
+function renderLegal(kind) {
+  const body = $(kind === "terms" ? "#terms-body" : "#privacy-body");
+  if (!body) return;
+  body.innerHTML = "";
+  LEGAL[kind].forEach(([title, text], i) => {
+    if (i === 0 && title === "مسودة للمراجعة") {
+      body.append(el("div", "draft", text));
+      return;
+    }
+    body.append(el("h2", null, title));
+    body.append(el("p", null, text));
+  });
+}
+
+function openLegal(kind) {
+  state.legalBack = state.screen;
+  show(kind === "terms" ? "terms" : "privacy");
+  renderLegal(kind);
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-legal]");
+  if (b) openLegal(b.getAttribute("data-legal"));
+});
+on("#terms-back", "click", () => show(state.legalBack || "feed"));
+on("#privacy-back", "click", () => show(state.legalBack || "feed"));
+
+// 2. Email verification: said plainly, with a way to send again.
+function renderVerifyBanner() {
+  const box = $("#verify-banner");
+  if (!box) return;
+  const u = state.user;
+  const need = Boolean(u) && u.emailVerified === false;
+  box.hidden = !need;
+}
+
+on("#verify-send", "click", async () => {
+  const btn = $("#verify-send");
+  btn.disabled = true;
+  btn.textContent = "بنبعت…";
+  try {
+    await sendVerification();
+    btn.textContent = "اتبعت. شوف إيميلك.";
+  } catch (ex) {
+    btn.textContent = ex?.code === "auth/too-many-requests" ? "جرّب بعد شوية." : "الرابط مامشيش.";
+  } finally { setTimeout(() => { btn.disabled = false; }, 3000); }
+});
+
+// 3. Sessions and devices.
+async function startMySession() {
+  if (!state.user) return;
+  if (state.sessionId) return;
+  try {
+    state.sessionId = await startSession(state.user.uid);
+    if (state.sessionTimer) clearInterval(state.sessionTimer);
+    state.sessionTimer = setInterval(() => {
+      if (state.user && state.sessionId) touchSession(state.user.uid, state.sessionId);
+    }, 120000);
+    if (state.mySessionUnsub) { try { state.mySessionUnsub(); } catch {} }
+    // If this device's own session disappears, someone cleared it from
+    // somewhere else, so this device signs itself out.
+    state.mySessionUnsub = watchMySession(state.user.uid, state.sessionId, (s) => {
+      if (!s) {
+        if (state.sessionTimer) clearInterval(state.sessionTimer);
+        state.sessionId = null;
+        signOutUser();
+      }
+    });
+  } catch (ex) { console.error(ex); }
+}
+
+function renderSessions() {
+  const box = $("#sessions-box");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.sessions.length) { box.append(el("div", "empty", "مفيش جلسات مسجّلة.")); return; }
+  state.sessions.forEach((s) => {
+    const row = el("div", "sess-row");
+    const left = el("div", null);
+    left.append(el("div", null, (s.device || "جهاز") + (s.id === state.sessionId ? " · الجهاز ده" : "")));
+    left.append(el("div", "meta", timeAgo(s.lastSeen || s.createdAt)));
+    row.append(left);
+    if (s.id !== state.sessionId) {
+      const out = el("button", "mini", "خروج");
+      out.type = "button";
+      out.style.cssText = "background:none;border:0;color:var(--accent);font:inherit;font-size:12px;text-decoration:underline;cursor:pointer";
+      out.addEventListener("click", async () => {
+        out.disabled = true;
+        try { await endSession(state.user.uid, s.id); } catch (ex) { console.error(ex); }
+        finally { out.disabled = false; }
+      });
+      row.append(out);
+    }
+    box.append(row);
+  });
+}
+
+on("#sessions-out-all", "click", async () => {
+  if (!state.user) return;
+  if (!confirm("هتخرج من كل الأجهزة، بما فيها الجهاز ده. متأكد؟")) return;
+  const btn = $("#sessions-out-all");
+  btn.disabled = true;
+  try {
+    await clearAllSessions(state.user.uid);
+    state.sessionId = null;
+    await signOutUser();
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أخرج من الأجهزة");
+  } finally { btn.disabled = false; }
+});
