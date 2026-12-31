@@ -1,6 +1,6 @@
 import {
   watchAuth, signUp, signIn, signOutUser,
-  watchDiscussions, createDiscussion, watchPost, watchComments, addComment,
+  watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
   watchSummary, lockSummary, saveSummary, releaseLock
 } from "./api.js";
 import { generateSummary, aiEnabled } from "./ai.js";
@@ -12,21 +12,23 @@ const el = (tag, cls, text) => {
   if (text != null) n.textContent = text;
   return n;
 };
+const SVG = (path, size = 13) =>
+  `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
+const ICON = {
+  heart: '<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l8.8 8.8 8.8-8.8a5.5 5.5 0 0 0 0-7.8z"/>',
+  reply: '<path d="M9 17H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2"/><path d="M13 21l4-4-4-4"/><path d="M7 13h10"/>',
+  source: '<path d="M9 18l6-6-6-6"/>',
+  chat: '<path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.9-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4z"/>',
+  people: '<path d="M17 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3.5"/><path d="M22 20v-2a4 4 0 0 0-3-3.9"/>'
+};
+
+const MIN_COMMENTS_FOR_SUMMARY = 3;
 
 const state = {
-  user: null,
-  screen: "auth",
-  signedOut: false,
-  discussions: [],
-  postId: null,
-  post: null,
-  comments: [],
-  summary: null,
-  generating: false,
-  tab: "fusha",
-  replyTo: null,
-  highlight: new Set(),
-  unsubs: []
+  user: null, signedOut: false, screen: "feed", discussions: [],
+  postId: null, post: null, comments: [], summary: null,
+  generating: false, tab: "fusha", replyTo: null,
+  highlight: new Set(), pendingLikes: new Set(), unsubs: []
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -41,11 +43,23 @@ const timeAgo = (ts) => {
   return `قبل ${Math.round(hrs / 24)} يوم`;
 };
 
+// No photos yet: initials on a colour derived from the user id, so the same
+// person always gets the same colour on every device.
+const AV_COLORS = ["#0f766e", "#7a5af8", "#b54708", "#175cd3", "#c01048", "#067647", "#93370d", "#5925dc"];
+function avatarFor(authorId, authorName) {
+  const name = (authorName || "مستخدم").trim();
+  const parts = name.split(/\s+/).filter(Boolean);
+  const initials = (parts[0]?.[0] || "؟") + (parts[1]?.[0] || "");
+  let h = 0;
+  for (const ch of (authorId || name)) h = (h * 31 + ch.charCodeAt(0)) % 9973;
+  const a = el("div", "av", initials);
+  a.style.background = AV_COLORS[h % AV_COLORS.length];
+  return a;
+}
+
 function show(screen) {
   state.screen = screen;
-  ["auth", "feed", "post"].forEach((s) => {
-    $(`#screen-${s}`).hidden = s !== screen;
-  });
+  ["auth", "feed", "post"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -118,7 +132,7 @@ function renderFeed() {
   if (state.signedOut) {
     const banner = el("div", "card visitor");
     banner.append(el("div", "post-title", "بتقرا كزائر"));
-    banner.append(el("div", "post-preview", "تقدر تفتح أي نقاش وتشوف الملخص. عشان تعلّق أو تفتح نقاش، سجّل دخولك."));
+    banner.append(el("div", "post-preview", "تقدر تفتح أي نقاش وتشوف الملخص والتعليقات. عشان تعلّق أو تعمل لايك أو تفتح نقاش، سجّل دخولك."));
     const b = el("button", "btn", "دخول أو حساب جديد");
     b.type = "button";
     b.addEventListener("click", () => show("auth"));
@@ -126,17 +140,19 @@ function renderFeed() {
     list.append(banner);
   }
   if (!state.discussions.length) {
-    list.append(el("div", "empty", "لسه مفيش نقاش. ابدأ أول واحد من الزرار اللي تحت."));
+    list.append(el("div", "empty", "لسه مفيش نقاش. ابدأ أول واحد."));
     return;
   }
   state.discussions.forEach((d) => {
-    const card = el("button", "card post-card");
+    const card = el("button", "post-card");
     card.type = "button";
-    const t = el("div", "post-title", d.title);
-    const meta = el("div", "post-meta",
-      `${d.authorName || "مستخدم"} · ${d.commentCount || 0} تعليق · ${timeAgo(d.lastActivityAt)}`);
-    const preview = el("div", "post-preview", (d.body || "").slice(0, 140));
-    card.append(t, preview, meta);
+    card.append(el("div", "post-title", d.title));
+    if (d.body) card.append(el("div", "post-preview", d.body));
+    const meta = el("div", "post-meta");
+    meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
+    meta.append(el("span", null, "·"));
+    meta.append(el("span", null, timeAgo(d.lastActivityAt)));
+    card.append(meta);
     card.addEventListener("click", () => openPost(d.id));
     list.append(card);
   });
@@ -167,10 +183,7 @@ $("#new-form").addEventListener("submit", async (e) => {
 
 $("#post-back").addEventListener("click", () => {
   stopWatching();
-  state.postId = null;
-  state.post = null;
-  state.comments = [];
-  state.summary = null;
+  state.postId = null; state.post = null; state.comments = []; state.summary = null;
   show("feed");
 });
 
@@ -178,38 +191,34 @@ $("#post-back").addEventListener("click", () => {
 function openPost(postId) {
   stopWatching();
   state.postId = postId;
-  state.post = null;
-  state.comments = [];
-  state.summary = null;
-  state.replyTo = null;
-  state.highlight = new Set();
+  state.post = null; state.comments = []; state.summary = null;
+  state.replyTo = null; state.highlight = new Set();
   show("post");
   $("#post-title").textContent = "…";
   $("#post-body").textContent = "";
+  $("#post-stats").innerHTML = "";
   $("#summary-panel").innerHTML = "";
   $("#comments-list").innerHTML = "";
+  $("#composer").hidden = state.signedOut;
+  $("#visitor-note").hidden = !state.signedOut;
 
-  const composer = $(".composer");
-  if (composer) composer.hidden = state.signedOut;
   state.unsubs.push(watchPost(postId, (p) => {
     state.post = p;
     if (!p) return;
     $("#post-title").textContent = p.title;
     $("#post-body").textContent = p.body || "";
-    $("#post-byline").textContent = `${p.authorName || "مستخدم"} · ${timeAgo(p.createdAt)}`;
+    renderStats();
     renderSummary();
     scheduleRefresh();
   }));
-
   state.unsubs.push(watchComments(postId, (cs) => {
     state.comments = cs;
+    renderStats();
     renderComments();
     renderSummary();
     scheduleRefresh();
   }));
-
   state.unsubs.push(watchSummary(postId, (s) => {
-    // stored as { data: <summary>, generatedAt, basedOnCount, model }
     state.summary = s && s.data
       ? { ...s.data, generatedAt: s.generatedAt ?? s.data.generatedAt, basedOnCount: s.basedOnCount ?? s.data.basedOnCount }
       : null;
@@ -218,48 +227,111 @@ function openPost(postId) {
   }));
 }
 
-/* ----- summary rendering ----- */
-function chip(text, kind) {
-  const c = el("span", "chip " + (kind || ""), text);
-  return c;
+function participantCount() {
+  return new Set(state.comments.map((c) => c.authorId)).size;
 }
 
-function tappable(text, ids, kind) {
-  const b = el("button", "src" + (kind ? " " + kind : ""));
+function renderStats() {
+  const box = $("#post-stats");
+  box.innerHTML = "";
+  const mk = (icon, n, label) => {
+    const s = el("div", "stat");
+    s.innerHTML = SVG(icon, 12);
+    const b = el("b", null, String(n));
+    s.append(b, el("span", null, label));
+    return s;
+  };
+  box.append(mk(ICON.chat, state.comments.length, "تعليق"));
+  box.append(mk(ICON.people, participantCount(), "مشارك"));
+  $("#comments-title").textContent = `التعليقات (${state.comments.length})`;
+}
+
+/* ----- summary ----- */
+function srcButton(ids) {
+  const b = el("button", "src-btn");
   b.type = "button";
-  b.dataset.ids = ids.join(",");
-  b.append(el("span", "src-text", text));
-  b.append(el("span", "src-count", `${ids.length}`));
-  b.addEventListener("click", () => openSources(ids));
+  b.innerHTML = SVG(ICON.source, 11) + `<span>${ids.length} مصدر</span>`;
+  b.addEventListener("click", (e) => { e.stopPropagation(); openSources(ids); });
   return b;
+}
+
+function pointRow(text, ids, kind, rank) {
+  const row = el("div", "pt" + (kind ? " " + kind : ""));
+  if (rank != null) row.append(el("div", "rank", String(rank)));
+  row.append(el("div", "pt-text", text));
+  row.append(srcButton(ids));
+  return row;
+}
+
+function section(kind, title, rows, total) {
+  const s = el("div", "sec " + kind);
+  const head = el("div", "sec-head");
+  head.append(el("span", "dot"));
+  head.append(el("h4", null, title));
+  if (total != null) head.append(el("span", "count", `${total}`));
+  s.append(head);
+  rows.forEach((r) => s.append(r));
+  return s;
 }
 
 function renderSummary() {
   const panel = $("#summary-panel");
   const count = state.comments.length;
+  const s = state.summary;
   panel.innerHTML = "";
 
   const head = el("div", "sum-head");
   head.append(el("div", "sum-title", "ملخص النقاش بالذكاء الاصطناعي"));
-  const s = state.summary;
-  const meta = el("div", "sum-meta");
-  if (state.generating) meta.textContent = "بيحدّث الملخص دلوقتي…";
-  else if (s) meta.textContent = `مبني على ${s.basedOnCount || 0} تعليق · ${timeAgo(s.generatedAt)}`;
-  else if (!aiEnabled) meta.textContent = "الملخص الذكي متوقف في النسخة المنشورة";
-  else meta.textContent = count < 2 ? "محتاج تعليقين على الأقل عشان يبدأ" : "لسه مفيش ملخص";
-  head.append(meta);
+  const chip = el("div", "state");
+  if (!aiEnabled) { chip.textContent = "متوقف"; }
+  else if (state.generating) { chip.textContent = "بيتحدّث…"; chip.classList.add("busy"); }
+  else if (s) { chip.textContent = "محدّث"; chip.classList.add("live"); }
+  else { chip.textContent = "لسه"; }
+  head.append(chip);
   panel.append(head);
 
-  if (state.generating && !s) {
-    panel.append(el("div", "sum-loading", "بنجمع الآراء ونلخصها…"));
-    return;
-  }
-  if (!s) {
-    if (!aiEnabled) panel.append(el("div", "sum-loading", "النقاش شغال عادي. الملخص بالذكاء الاصطناعي محتاج مفتاح على السيرفر قبل ما يشتغل هنا."));
+  const meta = el("div", "sum-meta");
+  if (s) meta.textContent = `مبني على ${s.basedOnCount || 0} تعليق · ${timeAgo(s.generatedAt)}`;
+  else meta.textContent = count < MIN_COMMENTS_FOR_SUMMARY
+    ? "لسه النقاش صغير"
+    : "بيتجهّز أول ملخص";
+  panel.append(meta);
+
+  if (!aiEnabled) {
+    panel.append(el("div", "sum-loading", "الملخص الذكي متوقف في النسخة المنشورة."));
     return;
   }
 
-  // dialect tabs
+  // too young to summarise: say so plainly, and show how close it is
+  if (!s && count < MIN_COMMENTS_FOR_SUMMARY) {
+    const box = el("div", "sum-empty");
+    const dots = el("div", "dots");
+    for (let i = 0; i < MIN_COMMENTS_FOR_SUMMARY; i++) {
+      const d = el("i");
+      if (i < count) d.classList.add("on");
+      dots.append(d);
+    }
+    box.append(dots);
+    box.append(el("p", null, "الملخص بيبدأ لما يبقى فيه ٣ تعليقات على الأقل، عشان يبقى فيه كلام حقيقي يتلخص."));
+    box.append(el("small", null, `فاضل ${MIN_COMMENTS_FOR_SUMMARY - count} تعليق`));
+    panel.append(box);
+    return;
+  }
+
+  if (!s) {
+    const box = el("div");
+    box.append(el("div", "skel"));
+    box.append(el("div", "skel", null));
+    box.style.width = "100%";
+    const last = el("div", "skel");
+    last.style.width = "60%";
+    box.append(last);
+    box.append(el("div", "sum-meta", "بنجمع الآراء ونرتّبها…"));
+    panel.append(box);
+    return;
+  }
+
+  // tabs
   const tabs = el("div", "tabs");
   [["fusha", "بالفصحى"], ["egyptian", "بالمصري"]].forEach(([key, label]) => {
     const b = el("button", "tab" + (state.tab === key ? " active" : ""), label);
@@ -272,60 +344,44 @@ function renderSummary() {
   const active = s[state.tab] || s.fusha || {};
   if (active.overview) panel.append(el("p", "sum-overview", active.overview));
 
-  if (active.points?.length) {
-    const ul = el("ul", "sum-points");
-    active.points.forEach((p) => {
-      const li = el("li");
-      li.append(tappable(p.text, p.commentIds, p.kind === "disagreement" ? "against" : p.kind === "agreement" ? "for" : ""));
-      ul.append(li);
-    });
-    panel.append(ul);
-  }
+  panel.append((() => {
+    const h = el("div", "sum-hint");
+    h.innerHTML = SVG(ICON.source, 11);
+    h.append(el("span", null, "اضغط «مصدر» جنب أي نقطة تشوف التعليقات اللي اتبنت عليها."));
+    return h;
+  })());
 
   if (s.topOpinions?.length) {
-    const block = el("div", "sum-block");
-    block.append(el("h4", null, "أكتر الآراء تكرارًا"));
-    s.topOpinions.slice(0, 4).forEach((o, i) => {
-      const row = el("div", "rank-row");
-      row.append(el("span", "rank", `${i + 1}`));
-      row.append(tappable(`${o.text} (${o.count} تعليق)`, o.commentIds));
-      block.append(row);
-    });
-    panel.append(block);
+    panel.append(section("repeat", "أكتر الآراء تكرارًا", s.topOpinions.slice(0, 4).map((o, i) =>
+      pointRow(`${o.text}`, o.commentIds, null, i + 1)), s.topOpinions.length));
   }
-
-  const two = el("div", "sum-cols");
   if (s.agreements?.length) {
-    const b = el("div", "sum-block agree");
-    b.append(el("h4", null, "نقاط الاتفاق"));
-    s.agreements.forEach((a) => b.append(tappable(a.text, a.commentIds, "for")));
-    two.append(b);
+    panel.append(section("agree", "نقاط الاتفاق", s.agreements.map((a) => pointRow(a.text, a.commentIds, "agree")), s.agreements.length));
   }
   if (s.disagreements?.length) {
-    const b = el("div", "sum-block disagree");
-    b.append(el("h4", null, "نقاط الاختلاف"));
-    s.disagreements.forEach((a) => b.append(tappable(a.text, a.commentIds, "against")));
-    two.append(b);
+    panel.append(section("disagree", "نقاط الاختلاف", s.disagreements.map((a) => pointRow(a.text, a.commentIds, "disagree")), s.disagreements.length));
   }
-  if (two.children.length) panel.append(two);
-
   if (s.clusters?.length) {
-    const block = el("div", "sum-block");
-    block.append(el("h4", null, "التعليقات المتشابهة اتجمعت في"));
-    s.clusters.forEach((c) => {
-      const row = el("div", "cluster-row");
-      const b = tappable(state.tab === "egyptian" ? c.labelEg : c.label, c.commentIds);
-      b.prepend(chip(c.stance === "agree" ? "مؤيد" : c.stance === "disagree" ? "معارض" : "مختلط",
-        c.stance === "agree" ? "for" : c.stance === "disagree" ? "against" : ""));
-      row.append(b);
-      if (c.gist) row.append(el("div", "cluster-gist", c.gist));
-      block.append(row);
+    const rows = s.clusters.map((c) => {
+      const row = el("div", "pt");
+      const b = srcButton(c.commentIds);
+      const stance = el("span", "chip " + (c.stance === "agree" ? "for" : c.stance === "disagree" ? "against" : ""),
+        c.stance === "agree" ? "مؤيد" : c.stance === "disagree" ? "معارض" : "مختلط");
+      const wrap = el("div", "pt-text");
+      wrap.append(el("div", null, state.tab === "egyptian" ? c.labelEg : c.label));
+      if (c.gist) wrap.append(el("div", "cluster-gist", c.gist));
+      row.append(stance, wrap, b);
+      return row;
     });
-    panel.append(block);
+    panel.append(section("cluster", "تعليقات متشابهة اتجمعت", rows, s.clusters.length));
+  }
+
+  if (active.points?.length) {
+    panel.append(section("repeat", "نقاط من الملخص", active.points.map((p) => pointRow(p.text, p.commentIds)), active.points.length));
   }
 
   if (count > (s.basedOnCount || 0)) {
-    panel.append(el("div", "sum-stale", `في ${count - (s.basedOnCount || 0)} تعليق جديد، الملخص بيتحدّث لوحده…`));
+    panel.append(el("div", "sum-stale", `في ${count - (s.basedOnCount || 0)} تعليق جديد، الملخص بيتحدّث لوحده خلال لحظات.`));
   }
 }
 
@@ -333,27 +389,42 @@ function renderSummary() {
 function renderComments() {
   const list = $("#comments-list");
   list.innerHTML = "";
-  const roots = state.comments.filter((c) => !c.parentId);
-  const repliesOf = (id) => state.comments.filter((c) => c.parentId === id);
-
   if (!state.comments.length) {
     list.append(el("div", "empty", "مفيش تعليقات. كن أول واحد يقول رأيه."));
     return;
   }
+  const roots = state.comments.filter((c) => !c.parentId);
+  const repliesOf = (id) => state.comments.filter((c) => c.parentId === id);
 
   const node = (c, isReply) => {
     const wrap = el("div", "comment" + (isReply ? " reply" : "") + (state.highlight.has(c.id) ? " hl" : ""));
     wrap.dataset.cid = c.id;
+    wrap.append(avatarFor(c.authorId, c.authorName));
+    const main = el("div", "c-main");
     const top = el("div", "comment-top");
     top.append(el("span", "comment-author", c.authorName || "مستخدم"));
     top.append(el("span", "comment-time", timeAgo(c.createdAt)));
-    const body = el("div", "comment-body", c.body);
+    main.append(top);
+    main.append(el("div", "comment-body", c.body));
+
     const actions = el("div", "comment-actions");
-    const rb = el("button", "link-btn", "رد");
+    const liked = (c.likedBy || []).includes(state.user?.uid);
+    const like = el("button", "act" + (liked ? " liked" : ""));
+    like.type = "button";
+    like.innerHTML = SVG(ICON.heart, 13);
+    like.append(el("span", null, String((c.likedBy || []).length)));
+    like.addEventListener("click", () => onLike(c, !liked));
+    actions.append(like);
+
+    const rb = el("button", "act");
     rb.type = "button";
-    rb.addEventListener("click", () => setReply(c));
+    rb.innerHTML = SVG(ICON.reply, 13);
+    rb.append(el("span", null, "رد"));
+    rb.addEventListener("click", () => { if (state.signedOut) { show("auth"); return; } setReply(c); });
     actions.append(rb);
-    wrap.append(top, body, actions);
+
+    main.append(actions);
+    wrap.append(main);
     return wrap;
   };
 
@@ -363,16 +434,30 @@ function renderComments() {
   });
 }
 
+async function onLike(c, like) {
+  if (state.signedOut) { show("auth"); return; }
+  if (state.pendingLikes.has(c.id)) return;
+  state.pendingLikes.add(c.id);
+  try {
+    await toggleLike(state.postId, c.id, like);
+  } catch (ex) {
+    console.error("like failed", ex);
+  } finally {
+    state.pendingLikes.delete(c.id);
+  }
+}
+
 function setReply(c) {
   state.replyTo = c;
   $("#reply-chip").hidden = false;
-  $("#reply-chip-text").textContent = `بترد على ${c.authorName || "مستخدم"}: ${c.body.slice(0, 40)}…`;
+  $("#reply-chip-text").textContent = `بترد على ${c.authorName || "مستخدم"}: ${c.body.slice(0, 36)}…`;
   $("#comment-input").focus();
 }
 $("#reply-cancel").addEventListener("click", () => {
   state.replyTo = null;
   $("#reply-chip").hidden = true;
 });
+$("#visitor-login").addEventListener("click", () => show("auth"));
 
 $("#comment-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -398,22 +483,25 @@ $("#comment-form").addEventListener("submit", async (e) => {
   }
 });
 
-/* ----- source sheet ----- */
+/* ----- sources ----- */
 function openSources(ids) {
   state.highlight = new Set(ids);
   renderComments();
   const picked = ids.map((id) => state.comments.find((c) => c.id === id)).filter(Boolean);
-  const sheet = $("#source-sheet");
   const body = $("#source-sheet-body");
   body.innerHTML = "";
-  body.append(el("div", "sheet-title", `النقطة دي مبنية على ${picked.length} تعليق`));
+  body.append(el("div", "sheet-title", `التعليقات اللي اتبنت عليها النقطة`));
+  body.append(el("div", "sheet-sub", `${picked.length} تعليق`));
   picked.forEach((c) => {
     const card = el("div", "source-card");
-    card.append(el("div", "comment-author", c.authorName || "مستخدم"));
-    card.append(el("div", "comment-body", c.body));
+    card.append(avatarFor(c.authorId, c.authorName));
+    const m = el("div", "c-main");
+    m.append(el("div", "comment-author", c.authorName || "مستخدم"));
+    m.append(el("div", "comment-body", c.body));
+    card.append(m);
     body.append(card);
   });
-  sheet.hidden = false;
+  $("#source-sheet").hidden = false;
   const first = $(".comment.hl");
   if (first) first.scrollIntoView({ behavior: "smooth", block: "center" });
 }
@@ -423,7 +511,7 @@ $("#source-sheet-close").addEventListener("click", () => {
   renderComments();
 });
 
-/* ----- refresh logic: only regenerate when the discussion actually changed ----- */
+/* ----- refresh ----- */
 let refreshTimer = null;
 let retryTimer = null;
 function scheduleRefresh(delay = 1500) {
@@ -435,12 +523,11 @@ async function maybeRefresh() {
   if (!state.postId || state.generating) return;
   if (!aiEnabled || state.signedOut) return;
   const count = state.comments.length;
-  if (count < 2) return;
+  if (count < MIN_COMMENTS_FOR_SUMMARY) return;
   const s = state.summary;
   const based = s?.basedOnCount || 0;
   if (count <= based) return;
-  const generatedAt = s?.generatedAt || 0;
-  const age = Date.now() - generatedAt;
+  const age = Date.now() - (s?.generatedAt || 0);
   if (age < 20000) {
     clearTimeout(retryTimer);
     retryTimer = setTimeout(() => maybeRefresh(), 20000 - age + 400);
@@ -456,7 +543,7 @@ async function runGeneration() {
   renderSummary();
   try {
     await lockSummary(postId);
-  } catch (ex) {
+  } catch {
     state.generating = false;
     renderSummary();
     clearTimeout(retryTimer);
@@ -470,16 +557,12 @@ async function runGeneration() {
       comments
     });
     await saveSummary(postId, {
-      data: result,
-      basedOnCount: comments.length,
-      generatedAt: result.generatedAt,
-      model: result.model,
-      postId
+      data: result, basedOnCount: comments.length,
+      generatedAt: result.generatedAt, model: result.model, postId
     });
   } catch (ex) {
     console.error("summary failed", ex);
     await releaseLock(postId).catch(() => {});
-    $("#summary-panel").dataset.error = ex?.message || "فشل";
     clearTimeout(retryTimer);
     retryTimer = setTimeout(() => maybeRefresh(), 30000);
   } finally {

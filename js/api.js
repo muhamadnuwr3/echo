@@ -15,7 +15,8 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
-  serverTimestamp, Timestamp, runTransaction, writeBatch
+  serverTimestamp, Timestamp, runTransaction, writeBatch, updateDoc,
+  arrayUnion, arrayRemove
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
 
@@ -105,11 +106,22 @@ export async function addComment(postId, { body, parentId = null, rootId = null 
       body: body.trim(),
       parentId,
       rootId,
+      likedBy: [],
       createdAt: serverTimestamp()
     });
     tx.update(postRef, { commentCount: n, lastActivityAt: serverTimestamp() });
   });
   return cRef.id;
+}
+
+// One tap, one write: the liker adds or removes themselves from the list, and the
+// rules refuse anything that is not exactly that.
+export async function toggleLike(postId, commentId, like) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  await updateDoc(doc(db, "posts", postId, "comments", commentId), {
+    likedBy: like ? arrayUnion(u.uid) : arrayRemove(u.uid)
+  });
 }
 
 /* ------------------------------ AI summary ------------------------------ */
