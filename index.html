@@ -69,8 +69,10 @@
   .brand{display:flex;flex-direction:column;line-height:1.15}
   .brand b{font-size:16px;font-weight:700}
   .brand span{font-size:10.5px;color:var(--muted)}
-  .logo{width:32px;height:32px;border-radius:10px;background:var(--accent);color:var(--accent-ink);
-    display:grid;place-items:center;font-weight:700;font-size:14px;flex:0 0 auto}
+  .logo{width:34px;height:34px;border-radius:10px;background:transparent;color:var(--accent-ink);
+    display:grid;place-items:center;font-weight:700;font-size:14px;flex:0 0 auto;overflow:hidden}
+  .logo img{width:34px;height:34px;object-fit:contain;display:block}
+  .logo.fallback{background:var(--accent)}
   .spacer{flex:1}
   .user-chip{background:var(--accent-soft);color:var(--accent);border:0;border-radius:999px;
     padding:6px 12px;font-size:12px;max-width:42vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -261,7 +263,11 @@
   .picker{display:flex;gap:10px;margin-top:8px}
   .picker label{flex:1;margin:0;display:flex;align-items:center;justify-content:center;gap:6px;
     border:1px dashed #cbd5d9;border-radius:12px;padding:12px 8px;font-size:12px;color:var(--muted);background:var(--surface-2)}
-  .picker input{display:none}
+  /* A file input hidden with display:none is refused by some mobile browsers
+     when the label is tapped, and the picker never opens. This keeps the input
+     real and clickable but out of sight. */
+  .picker input{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;
+    clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0;padding:0;margin:-1px}
   .img-status{font-size:11.5px;margin-top:6px}
   .img-status.ok{color:var(--for)}
   .img-status.bad{color:var(--against)}
@@ -445,6 +451,18 @@
   ::placeholder{color:var(--muted-2);opacity:1}
   .card.visitor .post-title{color:var(--ink-strong)}
 
+  /* ---- on-demand translation, always labelled ---- */
+  .translate-row{display:flex;gap:8px;align-items:center;margin:6px 0 10px}
+  .translate-row select{font:inherit;background:var(--surface-2);color:var(--ink);border:1px solid var(--line);
+    border-radius:10px;padding:6px 9px;font-size:12.5px}
+  .tr-box{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px;margin:0 0 12px}
+  .tr-box .h{font-size:11.5px;color:var(--muted-2);margin-bottom:6px}
+  .tr-box .t{font-size:14.5px;line-height:1.85;white-space:pre-wrap}
+  /* ---- a voice note in a discussion ---- */
+  .voice-box{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:10px 12px;margin:12px 0}
+  .voice-box .h{font-size:12px;color:var(--muted-2);margin-bottom:6px}
+  .voice-box audio{width:100%}
+  #voice-rec.recording{background:rgba(255,107,138,.18);color:#ff6b8a}
   /* ---- what people cited, shown as theirs and marked unverified ---- */
   .sources-box{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px;margin:12px 0}
   .sources-box .h{font-size:12.5px;font-weight:700;color:var(--muted-2);margin-bottom:4px}
@@ -492,6 +510,17 @@
   .mod-log-row .t{color:var(--muted-2);font-size:11.5px}
   /* ---- stage C/D/E: saved, polls, explore, settings, accessibility ---- */
   .feed-nav{overflow-x:auto;flex-wrap:nowrap;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .btn.wide{width:100%;margin-bottom:8px}
+  /* On a narrow phone the five tabs have to fit without a half-cut word. */
+  @media (max-width: 400px){
+    .feed-nav{gap:6px}
+    .nav-pill{padding:7px 10px;font-size:12.5px}
+  }
+  /* Below this width even the five tabs do not fit, so explore moves into the
+     sheet rather than leaving a word cut in half. */
+  @media (max-width: 379px){
+    #nav-explore{display:none}
+  }
   .feed-nav::-webkit-scrollbar{display:none}
   .nav-pill{flex:0 0 auto}
   .post-tools{display:flex;gap:8px;align-items:center;margin:8px 0 2px}
@@ -534,7 +563,7 @@
 </div>
 
 <header class="topbar">
-  <div class="logo">ع</div>
+  <div class="logo" id="brand-mark"><img src="icons/mark.png" alt="شعار WASLA" width="30" height="30" /></div>
   <div class="brand"><b>إيكو</b><span>ECHO · من WASLA</span></div>
   <div class="spacer"></div>
   <button id="search-btn" class="bell" type="button" aria-label="بحث">🔍</button>
@@ -571,11 +600,9 @@
     <div class="feed-nav">
       <button class="nav-pill active" type="button" aria-current="page">النقاشات</button>
       <button class="nav-pill" id="nav-explore" type="button">استكشف</button>
-      <button class="nav-pill" id="nav-communities" type="button">المجتمعات</button>
-      <button class="nav-pill" id="nav-dms" type="button">الرسائل<span id="nav-dms-badge" class="pill-badge" hidden></span></button>
-      <button class="nav-pill" id="nav-rooms" type="button">غرف مباشرة</button>
-      <button class="nav-pill" id="nav-saved" type="button">المحفوظات</button>
-      <button class="nav-pill" id="nav-mod" type="button" hidden>الإبلاغات</button>
+      <button class="nav-pill" id="nav-communities" type="button">مجتمعات</button>
+      <button class="nav-pill" id="nav-dms" type="button">رسائل<span id="nav-dms-badge" class="pill-badge" hidden></span></button>
+      <button class="nav-pill" id="nav-more" type="button" aria-haspopup="dialog">المزيد</button>
     </div>
     <div class="stories" id="stories-strip" hidden></div>
     <div id="feed-list"></div>
@@ -588,9 +615,18 @@
     <button class="back" id="post-back" type="button" aria-label="رجوع">←</button>
     <h1 class="disc-title" id="post-title"></h1>
     <div class="disc-body" id="post-body"></div>
+    <div class="translate-row">
+      <button class="btn-ghost" type="button" id="tr-btn">ترجم النقاش</button>
+      <select id="tr-target" aria-label="لغة الترجمة">
+        <option value="en">إلى الإنجليزية</option>
+        <option value="ar">إلى العربية</option>
+      </select>
+    </div>
+    <div class="tr-box" id="tr-box" hidden></div>
     <div class="stats" id="post-stats"></div>
     <div class="post-tools" id="post-tools"></div>
     <div class="video-box" id="video-box" hidden></div>
+    <div class="voice-box" id="voice-box" hidden></div>
     <div class="sources-box" id="sources-box" hidden></div>
     <div class="poll-box" id="poll-box" hidden></div>
     <div class="owner-actions" id="post-owner"></div>
@@ -761,6 +797,19 @@
   </main>
 </section>
 
+<div class="modal" id="more-modal" hidden>
+  <div class="modal-card">
+    <h2 class="modal-title">المزيد</h2>
+    <button class="btn ghost wide" id="more-explore" type="button">استكشف</button>
+    <button class="btn ghost wide" id="more-rooms" type="button">غرف مباشرة</button>
+    <button class="btn ghost wide" id="more-saved" type="button">المحفوظات</button>
+    <button class="btn ghost wide" id="more-mod" type="button" hidden>الإبلاغات</button>
+    <div class="modal-actions">
+      <button class="btn-ghost" type="button" id="more-close">إغلاق</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="story-modal" hidden>
   <div class="modal-card">
     <h2 class="modal-title">قصة جديدة</h2>
@@ -880,7 +929,11 @@
         <button class="btn-ghost" type="button" id="poll-toggle" aria-pressed="false" aria-controls="poll-fields">
           استطلاع رأي
         </button>
+        <button class="btn-ghost" type="button" id="voice-rec" aria-pressed="false">
+          سجّل صوتك
+        </button>
       </div>
+      <div class="poll-note" id="voice-status" hidden></div>
       <div id="poll-fields" hidden>
         <label for="poll-o1">اختيارات التصويت (٢ على الأقل)</label>
         <input id="poll-o1" type="text" maxlength="80" placeholder="اختيار ١" />
