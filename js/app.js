@@ -56,7 +56,7 @@ const timeAgo = (ts) => {
 
 // No photos yet: initials on a colour derived from the user id, so the same
 // person always gets the same colour on every device.
-const AV_COLORS = ["#0f766e", "#7a5af8", "#b54708", "#175cd3", "#c01048", "#067647", "#93370d", "#5925dc"];
+const AV_COLORS = ["#7c3aed", "#c026d3", "#9333ea", "#4f46e5", "#db2777", "#6d28d9", "#a21caf", "#5b21b6"];
 function avatarFor(authorId, authorName, cls) {
   const known = state.users[authorId] || {};
   const gone = Boolean(authorId) && !state.users[authorId];
@@ -1108,6 +1108,17 @@ $("#edit-post-form").addEventListener("submit", async (e) => {
 });
 
 /* --------------------------------- boot --------------------------------- */
+// The opening mark is decoration, never a gate: it goes as soon as the first
+// frame is ready, and is removed on a hard 700ms cap whatever happens.
+function hideSplash() {
+  const s = $("#splash");
+  if (!s || s.classList.contains("gone")) return;
+  s.classList.add("gone");
+  setTimeout(() => s.remove(), 400);
+}
+requestAnimationFrame(() => requestAnimationFrame(hideSplash));
+setTimeout(hideSplash, 700);
+
 watchAuth((user) => {
   state.user = user;
   state.signedOut = !user;
