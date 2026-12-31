@@ -8,7 +8,10 @@ import {
   setPostLike, editPost, deletePost, editComment, deleteComment,
   notify, watchNotifications, markNotificationRead, markAllNotificationsRead, deleteNotification,
   watchCommunities, watchCommunity, watchCommunityMembers, watchCommunityPosts,
-  createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity
+  createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
+  chatIdFor, watchChats, watchMessages, sendMessage, markChatRead,
+  blockUser, unblockUser, watchBlocked, fileReport,
+  watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport
 } from "./api.js";
 import { generateSummary, aiEnabled } from "./ai.js";
 import * as storage from "./storage.js";
@@ -56,7 +59,10 @@ const state = {
   notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
   searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
   communities: [], communityId: null, community: null, communityPosts: [], communityMembers: [],
-  communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed"
+  communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed",
+  dms: [], dmUnsubs: [], chatOther: null, messages: [], msgUnsub: null,
+  blocked: new Set(), blockedUnsub: null, reportTarget: null,
+  suspended: null, suspUnsub: null, reports: [], modUnsub: null, isOwner: false
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -208,7 +214,7 @@ function renderSearch() {
       posts.push({ d, fromComment: !inTitle && !inBody && !!comment, comment });
     }
   });
-  const people = Object.values(state.users)
+  const people = Object.entries(state.users).map(([id, u]) => ({ id, ...u }))
     .filter((u) => u && (matchesQuery(u.displayName || "", tokens) || matchesQuery(u.username || "", tokens)))
     .sort((a, b) => String(a.displayName || "").localeCompare(String(b.displayName || ""), "ar"));
 
@@ -453,9 +459,323 @@ on("#comm-save", "click", async () => {
   } finally { btn.disabled = false; }
 });
 
+
+/* ------------------------------- messages ------------------------------- */
+//
+// Nothing listens in the background. The conversation list listens while the
+// messages screen is open, a thread listens while it is open, and both stop the
+// moment they close. Sending is two writes: the message, and the chat summary
+// that the list reads instead of reading every thread.
+
+function stopDmWatching() {
+  state.dmUnsubs.forEach((u) => { try { u(); } catch {} });
+  state.dmUnsubs = [];
+}
+function stopChatWatching() {
+  if (state.msgUnsub) { try { state.msgUnsub(); } catch {} state.msgUnsub = null; }
+}
+
+function otherName(uid) {
+  const u = state.users[uid];
+  return (u && u.displayName) || "مستخدم";
+}
+
+function openDms() {
+  stopDmWatching();
+  show("dms");
+  renderDms();
+  if (!state.user) return;
+  state.dmUnsubs.push(watchChats(state.user.uid, (rows) => { state.dms = rows; renderDms(); }));
+  if (!state.blockedUnsub) {
+    state.blockedUnsub = watchBlocked(state.user.uid, (set) => { state.blocked = set; });
+  }
+}
+
+function renderDms() {
+  const list = $("#dm-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const unread = state.dms.reduce((n, c) => n + ((c.unread && c.unread[state.user?.uid]) || 0), 0);
+  const badge = $("#nav-dms-badge");
+  if (badge) { badge.hidden = !unread; badge.textContent = unread || ""; }
+  if (!state.dms.length) {
+    list.append(el("div", "empty", "لسه مفيش رسائل. ابدأ محادثة."));
+    return;
+  }
+  state.dms.forEach((c) => {
+    const other = (c.members || []).find((m) => m !== state.user?.uid) || "";
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dm-row";
+    row.append(avatarFor(other, (c.names && c.names[other]) || otherName(other), "sr-av"));
+    const main = el("div", "dm-main");
+    main.append(el("div", "dm-name", (c.names && c.names[other]) || otherName(other)));
+    main.append(el("div", "dm-last", (c.lastSender === state.user?.uid ? "أنت: " : "") + (c.lastText || "")));
+    row.append(main);
+    const n = (c.unread && c.unread[state.user?.uid]) || 0;
+    if (n) row.append(el("div", "dm-unread", String(n)));
+    row.addEventListener("click", () => openChat(other));
+    list.append(row);
+  });
+}
+
+function openChat(otherUid) {
+  if (!state.user || !otherUid) return;
+  stopChatWatching();
+  state.chatOther = otherUid;
+  state.messages = [];
+  const cid = chatIdFor(state.user.uid, otherUid);
+  state.chatId = cid;
+  show("chat");
+  $("#chat-who").textContent = otherName(otherUid);
+  renderChat();
+  state.msgUnsub = watchMessages(cid, (rows) => {
+    state.messages = rows;
+    renderChat();
+    markChatRead(cid, state.user.uid).catch(() => {});
+  });
+}
+
+function renderChat() {
+  const box = $("#msg-list");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.messages.length) {
+    box.append(el("div", "empty", "لسه مفيش رسائل في المحادثة دي. اكتب أول واحدة."));
+  }
+  state.messages.forEach((m) => {
+    const mine = m.senderId === state.user?.uid;
+    const b = el("div", "msg" + (mine ? " me" : ""));
+    b.append(document.createTextNode(m.text || ""));
+    const t = el("div", "msg-time", timeAgo(m.createdAt));
+    b.append(t);
+    box.append(b);
+  });
+  const blocked = state.blocked.has(state.chatOther);
+  const note = $("#chat-note");
+  note.hidden = !blocked;
+  note.textContent = blocked ? "أنت حاظر الشخص ده. مش هتقدر تبعتله رسايل، وهو مش هيعرف." : "";
+  $("#msg-input").disabled = blocked;
+  $("#msg-submit").disabled = blocked;
+  $("#chat-block").textContent = blocked ? "إلغاء الحظر" : "حظر";
+  const scroller = document.scrollingElement || document.documentElement;
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function openDmPicker() {
+  $("#dm-search").value = "";
+  renderDmPeople("");
+  $("#dm-new-modal").hidden = false;
+  $("#dm-search").focus();
+}
+
+function renderDmPeople(q) {
+  const box = $("#dm-people");
+  box.innerHTML = "";
+  const tokens = q.trim() ? searchTokens(q) : [];
+  const people = Object.entries(state.users).map(([id, u]) => ({ id, ...u }))
+    .filter((u) => u && u.id !== state.user?.uid)
+    .filter((u) => !tokens.length || matchesQuery(u.displayName || "", tokens) || matchesQuery(u.username || "", tokens))
+    .slice(0, 40);
+  if (!people.length) {
+    box.append(el("div", "empty", "مفيش حد بالاسم ده."));
+    return;
+  }
+  people.forEach((u) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dm-row";
+    row.append(avatarFor(u.id, u.displayName, "sr-av"));
+    const main = el("div", "dm-main");
+    main.append(el("div", "dm-name", u.displayName || "مستخدم"));
+    if (u.username) main.append(el("div", "dm-last", "@" + u.username));
+    row.append(main);
+    row.addEventListener("click", () => {
+      $("#dm-new-modal").hidden = true;
+      openChat(u.id);
+    });
+    box.append(row);
+  });
+}
+
+on("#nav-dms", "click", () => openDms());
+on("#dms-back", "click", () => { stopDmWatching(); show("feed"); });
+on("#dm-new", "click", () => openDmPicker());
+on("#dm-new-cancel", "click", () => { $("#dm-new-modal").hidden = true; });
+on("#dm-search", "input", (e) => renderDmPeople(e.target.value));
+on("#chat-back", "click", () => {
+  stopChatWatching();
+  state.chatOther = null;
+  openDms();
+});
+on("#msg-form", "submit", async (e) => {
+  e.preventDefault();
+  const input = $("#msg-input");
+  const text = input.value.trim();
+  if (!text || !state.chatId || !state.chatOther) return;
+  input.value = "";
+  $("#msg-submit").disabled = true;
+  try {
+    await sendMessage(state.chatId, state.chatOther, text, {
+      [state.user.uid]: state.user.displayName || "مستخدم",
+      [state.chatOther]: otherName(state.chatOther)
+    });
+  } catch (ex) {
+    input.value = text;
+    alert(ex?.message === "Missing or insufficient permissions."
+      ? "مش عارف أبعت: فيه حظر بينك وبين الشخص ده."
+      : (ex?.message || "مش عارف أبعت"));
+  } finally {
+    $("#msg-submit").disabled = state.blocked.has(state.chatOther);
+  }
+});
+on("#chat-block", "click", async () => {
+  const target = state.chatOther;
+  if (!target || !state.user) return;
+  const blocked = state.blocked.has(target);
+  try {
+    if (blocked) await unblockUser(state.user.uid, target);
+    else await blockUser(state.user.uid, target);
+    state.blocked = new Set(state.blocked);
+    if (blocked) state.blocked.delete(target); else state.blocked.add(target);
+    renderChat();
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أغيّر الحظر");
+  }
+});
+
+/* -------------------------------- reports -------------------------------- */
+function openReport(target) {
+  if (!state.user) { show("auth"); return; }
+  state.reportTarget = target;
+  $("#report-what").textContent = target.label || "";
+  $("#report-reason").value = "";
+  $("#report-error").textContent = "";
+  $("#report-modal").hidden = false;
+  $("#report-reason").focus();
+}
+on("#chat-report", "click", () => openReport({
+  targetType: "message", targetId: state.chatId, targetOwnerId: state.chatOther,
+  label: "إبلاغ عن المحادثة مع " + otherName(state.chatOther)
+}));
+on("#report-cancel", "click", () => { $("#report-modal").hidden = true; });
+on("#report-send", "click", async () => {
+  const reason = $("#report-reason").value.trim();
+  const err = $("#report-error");
+  if (reason.length < 3) { err.textContent = "اكتب سبب الإبلاغ."; return; }
+  const btn = $("#report-send");
+  btn.disabled = true;
+  try {
+    await fileReport({ ...state.reportTarget, reason });
+    $("#report-modal").hidden = true;
+    alert("وصلنا الإبلاغ. شكراً.");
+  } catch (ex) {
+    err.textContent = ex?.message || "مش عارف أبعت الإبلاغ";
+  } finally { btn.disabled = false; }
+});
+
+
+/* ------------------------------- moderation ------------------------------ */
+//
+// The queue is one place, and the rules make it readable by the site owner
+// alone: everyone else asking for it is refused by the database, not by a
+// hidden button. The actions here are owner-only for the same reason.
+
+const OWNER_EMAIL = "mohamedahmed90016@gmail.com";
+
+function checkOwner() {
+  state.isOwner = Boolean(state.user && state.user.email === OWNER_EMAIL);
+  const pill = $("#nav-mod");
+  if (pill) pill.hidden = !state.isOwner;
+}
+
+function openModeration() {
+  if (!state.isOwner) return;
+  show("moderation");
+  renderModeration();
+  if (!state.modUnsub) {
+    state.modUnsub = watchReports((rows) => { state.reports = rows; renderModeration(); });
+  }
+}
+
+function reportTargetText(r) {
+  if (r.targetType === "post") return "نقاش";
+  if (r.targetType === "comment") return "تعليق";
+  if (r.targetType === "message") return "محادثة";
+  if (r.targetType === "profile") return "حساب";
+  if (r.targetType === "appeal") return "استئناف";
+  return r.targetType || "";
+}
+
+function renderModeration() {
+  const list = $("#mod-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.reports.length) {
+    list.append(el("div", "empty", "مفيش إبلاغات مفتوحة."));
+    return;
+  }
+  state.reports.forEach((r) => {
+    const card = el("div", "mod-card");
+    const top = el("div", "mod-top");
+    top.append(el("span", null, reportTargetText(r)));
+    top.append(el("span", null, timeAgo(r.createdAt)));
+    card.append(top);
+    card.append(el("div", "mod-what", "من " + (r.reporterName || "مستخدم")));
+    card.append(el("div", "mod-reason", r.reason || ""));
+    const acts = el("div", "mod-actions");
+    const postId = (r.targetType === "comment") ? String(r.targetId || "").split("/")[0] : r.targetId;
+    const commentId = (r.targetType === "comment") ? String(r.targetId || "").split("/")[1] : null;
+
+    const mk = (label, cls, fn) => {
+      const b = el("button", cls, label);
+      b.type = "button";
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try { await fn(); await resolveReport(r.id, "closed"); }
+        catch (ex) { alert(ex?.message || "مش عارف أنفّذ"); }
+        finally { b.disabled = false; }
+      });
+      return b;
+    };
+    if (r.targetType === "post" || r.targetType === "comment") {
+      acts.append(mk("إخفاء المحتوى", "", () => hideContent({ postId, commentId })));
+      acts.append(mk("حذف المحتوى", "danger", () => removeContent({ postId, commentId })));
+    }
+    if (r.targetOwnerId) {
+      acts.append(mk("إيقاف الحساب", "danger", () => suspendUser(r.targetOwnerId, r.reason)));
+    }
+    acts.append(mk("تجاهل", "", async () => {}));
+    card.append(acts);
+    list.append(card);
+  });
+}
+
+on("#nav-mod", "click", () => openModeration());
+on("#mod-back", "click", () => show("feed"));
+
+// A suspended account sees why, and can ask for a review from the same banner.
+function renderSuspension() {
+  const box = $("#susp-banner");
+  if (!box) return;
+  const s = state.suspended;
+  box.hidden = !s;
+  if (!s) return;
+  box.innerHTML = "";
+  box.append(el("b", null, "حسابك موقوف عن النشر"));
+  box.append(document.createTextNode(s.reason ? "السبب: " + s.reason : "من غير سبب مكتوب."));
+  const ap = el("button", "report-link", "اعمل استئناف");
+  ap.type = "button";
+  ap.addEventListener("click", () => openReport({
+    targetType: "appeal", targetId: state.user.uid, targetOwnerId: state.user.uid,
+    label: "استئناف على إيقاف الحساب"
+  }));
+  box.append(ap);
+}
+
 function show(screen) {
   state.screen = screen;
-  ["auth", "feed", "post", "profile", "notif", "search", "communities", "community"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+  ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -550,7 +870,8 @@ function postLikeButton(post) {
 function renderFeed() {
   const list = $("#feed-list");
   list.innerHTML = "";
-  $("#fab-new").hidden = state.signedOut;
+  $("#fab-new").hidden = state.signedOut || Boolean(state.suspended);
+  renderSuspension();
   if (state.signedOut) {
     const banner = el("div", "card visitor");
     banner.append(el("div", "post-title", "بتقرا كزائر"));
@@ -724,7 +1045,17 @@ function renderOwnerBar() {
   const box = $("#post-owner");
   box.innerHTML = "";
   const p = state.post;
-  if (!p || !state.user || p.authorId !== state.user.uid) return;
+  if (!p || !state.user) return;
+  if (p.authorId !== state.user.uid) {
+    const rp = el("button", null, "إبلاغ عن النقاش");
+    rp.type = "button";
+    rp.addEventListener("click", () => openReport({
+      targetType: "post", targetId: p.id, targetOwnerId: p.authorId,
+      label: "إبلاغ عن النقاش: " + (p.title || "")
+    }));
+    box.append(rp);
+    return;
+  }
   const edit = el("button", null, "تعديل النقاش");
   edit.type = "button";
   edit.addEventListener("click", () => {
@@ -965,6 +1296,16 @@ function renderComments() {
     rb.append(el("span", null, "رد"));
     rb.addEventListener("click", () => { if (state.signedOut) { show("auth"); return; } setReply(c); });
     actions.append(rb);
+
+    if (state.user && c.authorId !== state.user.uid && !c.hidden) {
+      const rp = el("button", "report-link", "إبلاغ");
+      rp.type = "button";
+      rp.addEventListener("click", () => openReport({
+        targetType: "comment", targetId: state.postId + "/" + c.id, targetOwnerId: c.authorId,
+        label: "إبلاغ عن تعليق من " + (c.authorName || "مستخدم")
+      }));
+      actions.append(rp);
+    }
 
     const mine = state.user && c.authorId === state.user.uid;
     if (mine) {
@@ -1308,6 +1649,16 @@ function renderProfile() {
     };
   }
 
+  if (!isMe && state.user) {
+    const rp = el("button", "report-link", "إبلاغ عن الحساب");
+    rp.type = "button";
+    rp.addEventListener("click", () => openReport({
+      targetType: "profile", targetId: state.profileUid, targetOwnerId: state.profileUid,
+      label: "إبلاغ عن " + ((state.profileUser && state.profileUser.displayName) || "حساب")
+    }));
+    stats.append(rp);
+  }
+
   if (isMe) {
     const out = el("button", "link-btn", "تسجيل الخروج");
     out.type = "button";
@@ -1538,4 +1889,9 @@ watchAuth((user) => {
     if (state.screen === "post") renderComments();
     if (state.screen === "profile") renderProfile();
   }));
+  // Moderation is a property of who is signed in, decided once per session.
+  checkOwner();
+  if (state.suspUnsub) { try { state.suspUnsub(); } catch {} }
+  state.suspUnsub = watchSuspended(state.user.uid, (s) => { state.suspended = s; renderSuspension(); });
+  renderSuspension();
 });
