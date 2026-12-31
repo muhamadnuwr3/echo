@@ -16,7 +16,7 @@ import {
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
   serverTimestamp, Timestamp, runTransaction, writeBatch, updateDoc, deleteDoc,
-  arrayUnion, arrayRemove, where, getDoc
+  arrayUnion, arrayRemove, where, getDoc, getDocs, increment
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
 
@@ -276,4 +276,95 @@ export async function saveSummary(postId, payload) {
 
 export async function releaseLock(postId) {
   await setDoc(summaryRef(postId), { lockUntil: null }, { merge: true });
+}
+
+
+/* ------------------------------ post likes ------------------------------ */
+// The liker adds themselves and the count moves by exactly one, in a single
+// write. The rules refuse anything else, so the count cannot be forged.
+export async function setPostLike(postId, like) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  await updateDoc(doc(db, "posts", postId), {
+    likedBy: like ? arrayUnion(u.uid) : arrayRemove(u.uid),
+    likeCount: increment(like ? 1 : -1)
+  });
+}
+
+/* --------------------------- edit and delete ---------------------------- */
+export async function editPost(postId, { title, body }) {
+  await updateDoc(doc(db, "posts", postId), { title, body, updatedAt: serverTimestamp() });
+}
+
+// Firestore never deletes a subcollection with its parent, so the comments go
+// first. If this is interrupted the post survives with some comments already
+// gone, which is visible and recoverable; the reverse would leave comments no
+// one can reach.
+export async function deletePost(postId) {
+  for (let round = 0; round < 20; round++) {
+    const snap = await getDocs(query(collection(db, "posts", postId, "comments"), limit(400)));
+    if (snap.empty) break;
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    if (snap.size < 400) break;
+  }
+  await deleteDoc(doc(db, "posts", postId));
+}
+
+export async function editComment(postId, commentId, body) {
+  await updateDoc(doc(db, "posts", postId, "comments", commentId), { body, editedAt: serverTimestamp() });
+}
+
+export async function deleteComment(postId, commentId) {
+  await deleteDoc(doc(db, "posts", postId, "comments", commentId));
+  await updateDoc(doc(db, "posts", postId), {
+    commentCount: increment(-1),
+    lastActivityAt: serverTimestamp()
+  });
+}
+
+/* ----------------------------- notifications ---------------------------- */
+// One document per event per actor, with a deterministic id, so liking twice or
+// following twice cannot produce two notifications for the same thing.
+function notifKey(type, actorId, target) {
+  return `${type}_${actorId}_${target}`.replace(/[^A-Za-z0-9_]/g, "").slice(0, 200);
+}
+
+export async function notify(recipientId, { type, targetId, postId, postTitle, commentId, body, actorName }) {
+  const u = auth.currentUser;
+  if (!u || !recipientId || recipientId === u.uid) return;
+  const id = notifKey(type, u.uid, targetId || postId || commentId || "");
+  await setDoc(doc(db, "notifications", recipientId, "items", id), {
+    type,
+    actorId: u.uid,
+    actorName: actorName || "",
+    postId: postId || "",
+    postTitle: postTitle || "",
+    commentId: commentId || "",
+    body: (body || "").slice(0, 160),
+    read: false,
+    createdAt: serverTimestamp()
+  }, { merge: true });
+}
+
+export function watchNotifications(uid, cb) {
+  const q = query(collection(db, "notifications", uid, "items"), orderBy("createdAt", "desc"), limit(60));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+    (err) => { console.error(err); cb([]); });
+}
+
+export async function markNotificationRead(uid, id) {
+  await updateDoc(doc(db, "notifications", uid, "items", id), { read: true });
+}
+
+export async function markAllNotificationsRead(uid, ids) {
+  if (!ids.length) return;
+  const batch = writeBatch(db);
+  ids.forEach((id) => batch.update(doc(db, "notifications", uid, "items", id), { read: true }));
+  await batch.commit();
+}
+
+export async function deleteNotification(uid, id) {
+  await deleteDoc(doc(db, "notifications", uid, "items", id));
 }

@@ -3,7 +3,9 @@ import {
   watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
   watchSummary, lockSummary, saveSummary, releaseLock,
   watchUser, watchUsers, updateProfileFields, claimUsername, releaseUsername,
-  watchFollowing, watchFollowers, setFollow, watchUserPosts
+  watchFollowing, watchFollowers, setFollow, watchUserPosts,
+  setPostLike, editPost, deletePost, editComment, deleteComment,
+  notify, watchNotifications, markNotificationRead, markAllNotificationsRead, deleteNotification
 } from "./api.js";
 import { generateSummary, aiEnabled } from "./ai.js";
 import * as storage from "./storage.js";
@@ -36,7 +38,8 @@ const state = {
   users: {}, myFollowing: new Set(),
   profileUid: null, profileUser: null, profilePosts: [],
   profilePhoto: null, profileCover: null, followers: 0, following: 0,
-  editPhoto: null, editCover: null, punsubs: []
+  editPhoto: null, editCover: null, punsubs: [],
+  notifications: [], unread: 0, notifUnsub: null, postLoaded: false
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -82,7 +85,7 @@ function avatarFor(authorId, authorName, cls) {
 
 function show(screen) {
   state.screen = screen;
-  ["auth", "feed", "post", "profile"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+  ["auth", "feed", "post", "profile", "notif"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -90,6 +93,7 @@ function show(screen) {
 }
 
 function stopWatching() {
+  if (state.notifUnsub) { state.notifUnsub(); state.notifUnsub = null; }
   state.unsubs.forEach((u) => { try { u(); } catch {} });
   state.unsubs = [];
 }
@@ -147,6 +151,32 @@ $("#topbar-user").addEventListener("click", () => {
 });
 
 /* --------------------------------- feed --------------------------------- */
+// One like button, used on the feed card and on the discussion itself.
+function postLikeButton(post) {
+  const liked = (post.likedBy || []).includes(state.user?.uid);
+  const b = el("button", "like-btn" + (liked ? " liked" : ""));
+  b.type = "button";
+  b.innerHTML = SVG(ICON.heart, 13);
+  b.append(el("span", null, String(post.likeCount || 0)));
+  b.title = liked ? "شيل الإعجاب" : "أعجبني";
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (state.signedOut) { show("auth"); return; }
+    b.disabled = true;
+    try {
+      await setPostLike(post.id, !liked);
+      if (!liked && state.users[post.authorId]) {
+        notify(post.authorId, {
+          type: "like", targetId: post.id, postId: post.id, postTitle: post.title,
+          actorName: state.users[state.user.uid]?.displayName || ""
+        });
+      }
+    } catch (ex) { console.error(ex); }
+    finally { b.disabled = false; }
+  });
+  return b;
+}
+
 function renderFeed() {
   const list = $("#feed-list");
   list.innerHTML = "";
@@ -178,6 +208,8 @@ function renderFeed() {
     card.append(el("div", "post-title", d.title));
     if (d.body) card.append(el("div", "post-preview", d.body));
     const meta = el("div", "post-meta");
+    meta.append(postLikeButton(d));
+    meta.append(el("span", null, "·"));
     meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
     meta.append(el("span", null, "·"));
     meta.append(el("span", null, timeAgo(d.lastActivityAt)));
@@ -231,12 +263,24 @@ function openPost(postId) {
   $("#composer").hidden = state.signedOut;
   $("#visitor-note").hidden = !state.signedOut;
 
+  state.postLoaded = false;
   state.unsubs.push(watchPost(postId, (p) => {
     state.post = p;
-    if (!p) return;
+    state.postLoaded = true;
+    if (!p) {
+      $("#post-title").textContent = "النقاش ده اتحذف";
+      $("#post-body").textContent = "صاحبه شاله. مفيش حاجة تتعرض هنا.";
+      $("#post-stats").innerHTML = "";
+      $("#post-owner").innerHTML = "";
+      $("#composer").hidden = true;
+      $("#summary-panel").innerHTML = "";
+      $("#comments-list").innerHTML = "";
+      return;
+    }
     $("#post-title").textContent = p.title;
     $("#post-body").textContent = p.body || "";
     renderStats();
+    renderOwnerBar();
     renderSummary();
     scheduleRefresh();
   }));
@@ -272,10 +316,43 @@ function renderStats() {
   };
   box.append(mk(ICON.chat, state.comments.length, "تعليق"));
   box.append(mk(ICON.people, participantCount(), "مشارك"));
+  if (state.post) box.append(postLikeButton(state.post));
   $("#comments-title").textContent = `التعليقات (${state.comments.length})`;
 }
 
 /* ----- summary ----- */
+function renderOwnerBar() {
+  const box = $("#post-owner");
+  box.innerHTML = "";
+  const p = state.post;
+  if (!p || !state.user || p.authorId !== state.user.uid) return;
+  const edit = el("button", null, "تعديل النقاش");
+  edit.type = "button";
+  edit.addEventListener("click", () => {
+    $("#edit-post-title").value = p.title || "";
+    $("#edit-post-body").value = p.body || "";
+    $("#edit-post-error").textContent = "";
+    $("#edit-post-modal").hidden = false;
+  });
+  const del = el("button", "danger", "حذف النقاش");
+  del.type = "button";
+  del.addEventListener("click", async () => {
+    const n = state.comments.length;
+    const msg = n
+      ? `هيتشال النقاش و${n} تعليق معاه. مش ممكن ترجع بعده. متأكد؟`
+      : "هيتشال النقاش. مش ممكن ترجع بعده. متأكد؟";
+    if (!confirm(msg)) return;
+    del.disabled = true;
+    try {
+      await deletePost(p.id);
+      show("feed");
+    } catch (ex) {
+      alert(ex?.message || "الحذف فشل");
+    } finally { del.disabled = false; }
+  });
+  box.append(edit, del);
+}
+
 function srcButton(ids) {
   const b = el("button", "src-btn");
   b.type = "button";
@@ -467,6 +544,28 @@ function renderComments() {
     rb.addEventListener("click", () => { if (state.signedOut) { show("auth"); return; } setReply(c); });
     actions.append(rb);
 
+    const mine = state.user && c.authorId === state.user.uid;
+    if (mine) {
+      const mini = el("div", "mini-actions");
+      const eb = el("button", null, "تعديل");
+      eb.type = "button";
+      eb.addEventListener("click", () => startCommentEdit(wrap, c));
+      const db = el("button", "danger", "حذف");
+      db.type = "button";
+      db.addEventListener("click", async () => {
+        if (!confirm(c.parentId ? "هيتشال الرد. متأكد؟" : "هيتشال التعليق وردوده. متأكد؟")) return;
+        db.disabled = true;
+        try {
+          const kids = state.comments.filter((x) => x.parentId === c.id);
+          for (const k of kids) await deleteComment(state.postId, k.id);
+          await deleteComment(state.postId, c.id);
+        } catch (ex) { alert(ex?.message || "الحذف فشل"); }
+        finally { db.disabled = false; }
+      });
+      mini.append(eb, db);
+      main.append(mini);
+    }
+
     main.append(actions);
     wrap.append(main);
     return wrap;
@@ -478,8 +577,33 @@ function renderComments() {
   });
 }
 
+function startCommentEdit(wrap, c) {
+  const body = wrap.querySelector(".comment-body");
+  if (!body || wrap.querySelector(".comment-edit")) return;
+  const ta = el("textarea", "comment-edit");
+  ta.value = c.body;
+  const save = el("button", "act", "حفظ");
+  save.type = "button";
+  const cancel = el("button", "act", "إلغاء");
+  cancel.type = "button";
+  const row = el("div", "mini-actions");
+  row.append(save, cancel);
+  body.replaceWith(ta);
+  ta.after(row);
+  cancel.addEventListener("click", () => renderComments());
+  save.addEventListener("click", async () => {
+    const v = ta.value.trim();
+    if (!v) return;
+    save.disabled = true;
+    try { await editComment(state.postId, c.id, v); }
+    catch (ex) { alert(ex?.message || "التعديل فشل"); }
+    finally { save.disabled = false; }
+  });
+}
+
 async function onLike(c, like) {
   if (state.signedOut) { show("auth"); return; }
+  // liking a comment notifies its author, once per person per comment
   if (state.pendingLikes.has(c.id)) return;
   state.pendingLikes.add(c.id);
   try {
@@ -511,11 +635,25 @@ $("#comment-form").addEventListener("submit", async (e) => {
   const btn = $("#comment-submit");
   btn.disabled = true;
   try {
+    const parent = state.replyTo;
+    const post = state.post;
+    const me = state.users[state.user?.uid]?.displayName || "";
     await addComment(state.postId, {
       body,
-      parentId: state.replyTo?.id || null,
-      rootId: state.replyTo ? (state.replyTo.rootId || state.replyTo.id) : null
+      parentId: parent?.id || null,
+      rootId: parent ? (parent.rootId || parent.id) : null
     });
+    if (post) {
+      const payload = {
+        postId: post.id, postTitle: post.title, body, actorName: me,
+        commentId: ""
+      };
+      if (parent && parent.authorId && parent.authorId !== state.user?.uid && state.users[parent.authorId]) {
+        notify(parent.authorId, { ...payload, type: "reply", targetId: parent.id });
+      } else if (post.authorId && post.authorId !== state.user?.uid && state.users[post.authorId]) {
+        notify(post.authorId, { ...payload, type: "comment", targetId: post.id });
+      }
+    }
     input.value = "";
     state.replyTo = null;
     $("#reply-chip").hidden = true;
@@ -729,7 +867,14 @@ function renderProfile() {
     action.className = following ? "btn ghost" : "btn";
     action.onclick = async () => {
       action.disabled = true;
-      try { await setFollow(state.profileUid, !following); }
+      try {
+        await setFollow(state.profileUid, !following);
+        if (!following && state.users[state.profileUid]) {
+          notify(state.profileUid, {
+            type: "follow", targetId: state.profileUid, actorName: state.users[state.user.uid]?.displayName || ""
+          });
+        }
+      }
       catch (ex) { console.error(ex); alert(ex?.message || "مش عارف"); }
       finally { action.disabled = false; }
     };
@@ -851,6 +996,88 @@ $("#edit-save").addEventListener("click", async () => {
   }
 });
 
+/* ------------------------------ notifications ---------------------------- */
+function notifText(n) {
+  const who = n.actorName || "حد";
+  if (n.type === "like") return `${who} عمل لايك على نقاشك${n.postTitle ? ": " + n.postTitle : ""}`;
+  if (n.type === "comment") return `${who} علّق على نقاشك${n.postTitle ? ": " + n.postTitle : ""}`;
+  if (n.type === "reply") return `${who} رد على تعليقك`;
+  if (n.type === "follow") return `${who} بقى يتابعك`;
+  return "تنبيه";
+}
+
+function renderBell() {
+  const bell = $("#bell");
+  bell.hidden = state.signedOut;
+  const c = $("#bell-count");
+  if (state.unread > 0) { c.hidden = false; c.textContent = state.unread > 9 ? "9+" : String(state.unread); }
+  else c.hidden = true;
+}
+
+function renderNotif() {
+  const list = $("#notif-list");
+  list.innerHTML = "";
+  if (!state.notifications.length) {
+    list.append(el("div", "empty", "مفيش تنبيهات لسه. أول ما حد يعمل لايك أو يعلّق أو يتابعك هتلاقيه هنا."));
+    return;
+  }
+  state.notifications.forEach((n) => {
+    const row = el("div", "notif" + (n.read ? "" : " unread"));
+    row.append(avatarFor(n.actorId, n.actorName));
+    const body = el("div", "notif-body");
+    body.append(el("div", "notif-text", notifText(n)));
+    body.append(el("div", "notif-time", timeAgo(n.createdAt)));
+    row.append(body);
+    row.addEventListener("click", () => openNotif(n));
+    list.append(row);
+  });
+}
+
+async function openNotif(n) {
+  if (!state.user) return;
+  if (!n.read) { try { await markNotificationRead(state.user.uid, n.id); } catch (e) { console.error(e); } }
+  if (n.type === "follow") { openProfile(n.actorId); return; }
+  if (n.postId) { openPost(n.postId); return; }
+  show("feed");
+}
+
+function watchMyNotifications() {
+  if (state.notifUnsub) { state.notifUnsub(); state.notifUnsub = null; }
+  if (!state.user) { state.notifications = []; state.unread = 0; renderBell(); return; }
+  state.notifUnsub = watchNotifications(state.user.uid, (rows) => {
+    state.notifications = rows;
+    state.unread = rows.filter((r) => !r.read).length;
+    renderBell();
+    if (state.screen === "notif") renderNotif();
+  });
+}
+
+$("#bell").addEventListener("click", () => {
+  if (!state.user) { show("auth"); return; }
+  show("notif");
+  renderNotif();
+});
+$("#notif-back").addEventListener("click", () => show("feed"));
+
+// edit the discussion you own
+$("#edit-post-cancel").addEventListener("click", () => { $("#edit-post-modal").hidden = true; });
+$("#edit-post-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const title = $("#edit-post-title").value.trim();
+  const body = $("#edit-post-body").value.trim();
+  const err = $("#edit-post-error");
+  err.textContent = "";
+  if (title.length < 3) { err.textContent = "العنوان قصير أوي."; return; }
+  const btn = $("#edit-post-save");
+  btn.disabled = true;
+  try {
+    await editPost(state.postId, { title, body });
+    $("#edit-post-modal").hidden = true;
+  } catch (ex) {
+    err.textContent = ex?.message || "التعديل فشل";
+  } finally { btn.disabled = false; }
+});
+
 /* --------------------------------- boot --------------------------------- */
 watchAuth((user) => {
   state.user = user;
@@ -863,6 +1090,8 @@ watchAuth((user) => {
     state.discussions = rows;
     renderFeed();
   }));
+  watchMyNotifications();
+  renderBell();
   state.unsubs.push(watchUsers((map) => {
     state.users = map;
     renderFeed();
