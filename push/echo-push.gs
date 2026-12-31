@@ -182,6 +182,58 @@ function fsPatch_(token, name, fields) {
   return res.getResponseCode() === 200;
 }
 
+// The same patch, but for fields whose Firestore value is not a timestamp: the
+// device token map is written back whole, so its values go through untouched.
+function fsPatchValue_(token, path, values) {
+  var mask = Object.keys(values).map(function (k) {
+    return 'updateMask.fieldPaths=' + encodeURIComponent(k);
+  }).join('&');
+  var res = UrlFetchApp.fetch(fsBase_() + '/' + path + '?' + mask, {
+    method: 'patch',
+    contentType: 'application/json',
+    headers: headers_(token),
+    payload: JSON.stringify({ fields: values }),
+    muteHttpExceptions: true
+  });
+  if (res.getResponseCode() !== 200) {
+    console.error('token cleanup failed ' + res.getResponseCode() + ' ' + res.getContentText());
+    return false;
+  }
+  return true;
+}
+
+// A token FCM has retired is taken out of that person's settings in the same
+// pass. Left in, it is retried every minute forever: the dead ones pile up
+// until a run hits the six minute ceiling and the people after it silently
+// stop hearing from us. The map is read raw and written back whole so the
+// entries that stay keep their own types.
+function dropTokens_(token, uid, dead) {
+  if (!dead.length) return false;
+  var res = UrlFetchApp.fetch(fsBase_() + '/users/' + uid + '/prefs/app', {
+    method: 'get',
+    headers: headers_(token),
+    muteHttpExceptions: true
+  });
+  if (res.getResponseCode() !== 200) return false;
+  var doc = JSON.parse(res.getContentText());
+  var mapValue = doc.fields && doc.fields.pushTokens && doc.fields.pushTokens.mapValue;
+  if (!mapValue || !mapValue.fields) return false;
+  var fields = mapValue.fields;
+  var changed = false;
+  Object.keys(fields).forEach(function (k) {
+    var entry = fields[k] && fields[k].mapValue && fields[k].mapValue.fields;
+    var t = entry && entry.token && entry.token.stringValue;
+    if (t && dead.indexOf(t) >= 0) {
+      delete fields[k];
+      changed = true;
+    }
+  });
+  if (!changed) return false;
+  return fsPatchValue_(token, 'users/' + uid + '/prefs/app', {
+    pushTokens: { mapValue: { fields: fields } }
+  });
+}
+
 /* ------------------------------------------------------------------ fcm -- */
 
 function sendToToken_(token, deviceToken, title, body, url) {
@@ -206,11 +258,14 @@ function sendToToken_(token, deviceToken, title, body, url) {
     muteHttpExceptions: true
   });
   var code = res.getResponseCode();
-  if (code !== 200) {
-    console.error('fcm ' + code + ' ' + res.getContentText());
-    return false;
-  }
-  return true;
+  if (code === 200) return 'ok';
+  var why = res.getContentText();
+  console.error('fcm ' + code + ' ' + why);
+  // 404 with UNREGISTERED is FCM saying the phone is gone: the browser data was
+  // cleared, the subscription rotated or the app was reinstalled. That token
+  // will never work again, so the caller drops it instead of retrying.
+  if (code === 404 || why.indexOf('UNREGISTERED') >= 0) return 'dead';
+  return 'fail';
 }
 
 // Every phone that turned notifications on: the tokens live in the person's
@@ -284,7 +339,13 @@ function sendNotifications_(token) {
     var target = targetsFor_(token, uid);
     if (target.wanted && target.tokens.length) {
       var text = notificationText_(data);
-      ok = target.tokens.some(function (d) { return sendToToken_(token, d, text.title, text.body, text.url); });
+      var dead = [];
+      target.tokens.forEach(function (d) {
+        var r = sendToToken_(token, d, text.title, text.body, text.url);
+        if (r === 'ok') ok = true;
+        if (r === 'dead') dead.push(d);
+      });
+      if (dead.length) dropTokens_(token, uid, dead);
       sent += ok ? 1 : 0;
     }
     // Marked either way: a notification that can never be delivered must not be
@@ -328,7 +389,14 @@ function sendMessages_(token) {
     var preview = chat.lastText ? String(chat.lastText).slice(0, 90) : '';
     var title = who + ' بعتلك رسالة';
     var url = site + '?dm=' + encodeURIComponent(sender);
-    var ok = target.tokens.some(function (d) { return sendToToken_(token, d, title, preview, url); });
+    var ok = false;
+    var dead = [];
+    target.tokens.forEach(function (d) {
+      var r = sendToToken_(token, d, title, preview, url);
+      if (r === 'ok') ok = true;
+      if (r === 'dead') dead.push(d);
+    });
+    if (dead.length) dropTokens_(token, recipient, dead);
     if (ok) sent += 1;
   });
 
