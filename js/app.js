@@ -831,8 +831,9 @@ $("#edit-save").addEventListener("click", async () => {
     }
     const fields = { displayName: name, bio, username: handle || "" };
     if (state.editPhoto) {
-      fields.photo = await storage.put(uid, "photo", state.editPhoto);
-      fields.thumb = await storage.put(uid, "thumb", state.editPhoto);
+      const pic = await storage.putProfilePhoto(uid, state.editPhoto);
+      fields.photo = pic.photo;
+      fields.thumb = pic.thumb;
     }
     if (state.editCover) fields.cover = await storage.put(uid, "cover", state.editCover);
     await updateProfileFields(uid, fields);

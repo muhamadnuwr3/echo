@@ -108,7 +108,7 @@ async function cloudinaryPut(uid, kind, source) {
   form.append("file", blob, `${uid}-${kind}.jpg`);
   form.append("upload_preset", cloudinaryConfig.uploadPreset);
   form.append("folder", cloudinaryConfig.folder || "wasla/echo");
-  form.append("public_id", `${uid}_${kind}`);
+  form.append("tags", `uid_${uid},kind_${kind}`);
   const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudinaryConfig.cloudName}/image/upload`, {
     method: "POST", body: form
   });
@@ -125,6 +125,18 @@ async function cloudinaryPut(uid, kind, source) {
     width: j.width,
     height: j.height
   };
+}
+
+// A profile picture is one upload, not two: the avatar is a 96px transformation
+// of the same asset, so no second file is stored and no second upload happens.
+export async function putProfilePhoto(uid, file) {
+  if (BACKEND === PROVIDER_CLOUDINARY) {
+    const photo = await cloudinaryPut(uid, "photo", file);
+    return { photo, thumb: { provider: PROVIDER_CLOUDINARY, path: photo.path, width: 96, height: 96, bytes: photo.bytes } };
+  }
+  const photo = await put(uid, "photo", file);
+  const thumb = await put(uid, "thumb", file);
+  return { photo, thumb };
 }
 
 // put(uid, kind, fileOrDataUrl) -> descriptor
