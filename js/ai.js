@@ -19,7 +19,7 @@ const SYSTEM = [
   "2. كل نقطة لازم يكون معاها معرّفات التعليقات اللي اتبنت عليها، من القايمة اللي اتبعتتلك بالحرف.",
   "3. لو مفيش تعليقات بتأيد فكرة، متخترعش رأي. سيب القايمة فاضية.",
   "4. اكتب بالفصحى في fusha، وبالعامية المصرية في egyptian (زي ما المصريين بيكتبوا على السوشيال ميديا).",
-  "5. اجمّع التعليقات المتشابهة في مجموعة واحدة (cluster) واذكر عدد التعليقات فيها.",
+  "5. اجمّع التعليقات المتشابهة في مجموعة واحدة (cluster). متحسبش أعداد ولا تكتبها: الأعداد بتتحسب من البيانات نفسها.",
   "6. ممنوع أي كلام خارج JSON."
 ].join("\n");
 
@@ -44,10 +44,10 @@ function buildPrompt({ title, body, comments }) {
   "clusters": [ { "label": "اسم المجموعة بالفصحى", "labelEg": "اسم المجموعة بالمصري", "stance": "agree|disagree|mixed", "gist": "الفكرة المشتركة", "commentIds": ["id1","id2"] } ],
   "agreements": [ { "text": "نقطة اتفاق", "commentIds": ["id1"] } ],
   "disagreements": [ { "text": "نقطة خلاف", "commentIds": ["id2","id3"] } ],
-  "topOpinions": [ { "text": "الرأي الأكتر تكرارًا", "count": 3, "commentIds": ["id1","id2","id3"] } ]
+  "topOpinions": [ { "text": "الرأي الأكتر تكرارًا", "commentIds": ["id1","id2","id3"] } ]
 }`,
     "",
-    "خلي بالك: commentIds لازم تكون معرّفات موجودة في القايمة فوق. topOpinions مرتبة من الأكتر تكرارًا للأقل."
+    "خلي بالك: commentIds لازم تكون معرّفات موجودة في القايمة فوق بالحرف. متكتبش أي أرقام أو أعداد."
   ].filter(Boolean).join("\n");
 }
 
@@ -120,38 +120,67 @@ function clean(list, valid, mapText) {
 }
 
 function normalize(parsed, comments) {
-  const valid = new Set(comments.map((c) => c.id));
+  const byId = new Map(comments.map((c) => [c.id, c]));
+
+  // Everything the summary claims is measured from the comments themselves:
+  // how many different people said it, and how much reaction those comments
+  // drew. The model supplies the grouping and the wording, never the numbers.
+  const measure = (ids) => {
+    const seen = new Set();
+    let likes = 0;
+    ids.forEach((id) => {
+      const c = byId.get(id);
+      if (!c) return;
+      if (c.authorId) seen.add(c.authorId);
+      likes += (c.likedBy || []).length;
+    });
+    return { people: seen.size, likes };
+  };
+
+  const withMeasure = (item) => {
+    const ids = [...new Set((Array.isArray(item.commentIds) ? item.commentIds : []).filter((id) => byId.has(id)))];
+    const { people, likes } = measure(ids);
+    return { ...item, commentIds: ids, people, likes };
+  };
+
+  // A point with no real comment behind it is not shown at all. This is what
+  // stops the model inventing a claim the discussion never made.
+  const keep = (item) => item.text && item.commentIds.length > 0 && item.people > 0;
+  const rank = (a, b) => (b.people - a.people) || (b.likes - a.likes) || (b.commentIds.length - a.commentIds.length);
+
+  const cleanList = (list) =>
+    (Array.isArray(list) ? list : [])
+      .map((item) => withMeasure({ ...item, text: (item.text || "").trim() }))
+      .filter(keep)
+      .sort(rank);
+
   const section = (s) => ({
     overview: typeof s?.overview === "string" ? s.overview : "",
-    points: clean(s?.points, valid, (p) => (p.text || "").trim())
+    points: cleanList(s?.points)
   });
 
   const clusters = (Array.isArray(parsed.clusters) ? parsed.clusters : [])
-    .map((c) => ({
+    .map((c) => withMeasure({
       label: (c.label || "").trim(),
       labelEg: (c.labelEg || c.label || "").trim(),
       stance: ["agree", "disagree", "mixed"].includes(c.stance) ? c.stance : "mixed",
       gist: (c.gist || "").trim(),
-      commentIds: (Array.isArray(c.commentIds) ? c.commentIds : []).filter((id) => valid.has(id))
+      commentIds: c.commentIds
     }))
-    .filter((c) => c.commentIds.length > 0)
-    .map((c) => ({ ...c, count: c.commentIds.length }))
-    .sort((a, b) => b.count - a.count);
-
-  const topOpinions = clean(parsed.topOpinions, valid, (p) => (p.text || "").trim())
-    .map((p) => ({ ...p, count: Number(p.count) > 0 ? Number(p.count) : p.commentIds.length }))
-    .sort((a, b) => b.count - a.count);
+    .filter((c) => c.commentIds.length > 0 && c.people > 0 && (c.label || c.gist))
+    .sort(rank);
 
   const out = {
     fusha: section(parsed.fusha),
     egyptian: section(parsed.egyptian),
     clusters,
-    agreements: clean(parsed.agreements, valid, (p) => (p.text || "").trim()),
-    disagreements: clean(parsed.disagreements, valid, (p) => (p.text || "").trim()),
-    topOpinions,
+    agreements: cleanList(parsed.agreements),
+    disagreements: cleanList(parsed.disagreements),
+    topOpinions: cleanList(parsed.topOpinions),
     model: gemini.model || "apps-script",
     generatedAt: Date.now(),
-    basedOnCount: comments.length
+    basedOnCount: comments.length,
+    basedOnPeople: new Set(comments.map((c) => c.authorId).filter(Boolean)).size
   };
 
   const usable = out.fusha.points.length + out.clusters.length + out.agreements.length + out.disagreements.length;

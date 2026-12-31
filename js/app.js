@@ -361,11 +361,24 @@ function srcButton(ids) {
   return b;
 }
 
-function pointRow(text, ids, kind, rank) {
+// How many different people said it, and how much reaction it drew. Both are
+// counted from the comments, never taken from the model.
+function measureLine(item) {
+  const people = item.people || 0;
+  const likes = item.likes || 0;
+  const bits = [`${people} ${people === 1 ? "شخص" : "أشخاص"}`];
+  if (likes > 0) bits.push(`${likes} لايك`);
+  return bits.join(" · ");
+}
+
+function pointRow(item, kind, rank) {
   const row = el("div", "pt" + (kind ? " " + kind : ""));
   if (rank != null) row.append(el("div", "rank", String(rank)));
-  row.append(el("div", "pt-text", text));
-  row.append(srcButton(ids));
+  const box = el("div", "pt-text");
+  box.append(el("div", null, item.text || ""));
+  box.append(el("div", "pt-measure", measureLine(item)));
+  row.append(box);
+  row.append(srcButton(item.commentIds || []));
   return row;
 }
 
@@ -397,7 +410,10 @@ function renderSummary() {
   panel.append(head);
 
   const meta = el("div", "sum-meta");
-  if (s) meta.textContent = `مبني على ${s.basedOnCount || 0} تعليق · ${timeAgo(s.generatedAt)}`;
+  if (s) {
+    const who = s.basedOnPeople ? ` من ${s.basedOnPeople} أشخاص` : "";
+    meta.textContent = `مبني على ${s.basedOnCount || 0} تعليق${who} · ${timeAgo(s.generatedAt)}`;
+  }
   else meta.textContent = count < MIN_COMMENTS_FOR_SUMMARY
     ? "لسه النقاش صغير"
     : "بيتجهّز أول ملخص";
@@ -462,19 +478,19 @@ function renderSummary() {
 
   if (s.topOpinions?.length) {
     panel.append(section("repeat", "أكتر الآراء تكرارًا", s.topOpinions.slice(0, 4).map((o, i) =>
-      pointRow(`${o.text}`, o.commentIds, null, i + 1)), s.topOpinions.length));
+      pointRow(o, null, i + 1)), s.topOpinions.length));
   }
   if (s.agreements?.length) {
-    panel.append(section("agree", "نقاط الاتفاق", s.agreements.map((a) => pointRow(a.text, a.commentIds, "agree")), s.agreements.length));
+    panel.append(section("agree", "نقاط الاتفاق", s.agreements.map((a) => pointRow(a, "agree")), s.agreements.length));
   }
   let disagreements = s.disagreements || [];
   if (!disagreements.length && s.clusters?.length) {
     disagreements = s.clusters
       .filter((c) => c.stance === "disagree")
-      .map((c) => ({ text: c.gist || (state.tab === "egyptian" ? c.labelEg : c.label), commentIds: c.commentIds }));
+      .map((c) => ({ text: c.gist || (state.tab === "egyptian" ? c.labelEg : c.label), commentIds: c.commentIds, people: c.people, likes: c.likes }));
   }
   if (disagreements.length) {
-    panel.append(section("disagree", "نقاط الاختلاف", disagreements.map((a) => pointRow(a.text, a.commentIds, "disagree")), disagreements.length));
+    panel.append(section("disagree", "نقاط الاختلاف", disagreements.map((a) => pointRow(a, "disagree")), disagreements.length));
   }
   if (s.clusters?.length) {
     const rows = s.clusters.map((c) => {
@@ -485,6 +501,7 @@ function renderSummary() {
       const wrap = el("div", "pt-text");
       wrap.append(el("div", null, state.tab === "egyptian" ? c.labelEg : c.label));
       if (c.gist) wrap.append(el("div", "cluster-gist", c.gist));
+      wrap.append(el("div", "pt-measure", measureLine(c)));
       row.append(stance, wrap, b);
       return row;
     });
@@ -496,7 +513,7 @@ function renderSummary() {
   const hasSections = (s.topOpinions?.length || 0) + (s.agreements?.length || 0) +
     (disagreements.length || 0) + (s.clusters?.length || 0);
   if (!hasSections && active.points?.length) {
-    panel.append(section("repeat", "نقاط من الملخص", active.points.map((p) => pointRow(p.text, p.commentIds)), active.points.length));
+    panel.append(section("repeat", "نقاط من الملخص", active.points.map((p) => pointRow(p)), active.points.length));
   }
 
   if (count > (s.basedOnCount || 0)) {
@@ -710,10 +727,16 @@ async function maybeRefresh() {
   const s = state.summary;
   const based = s?.basedOnCount || 0;
   if (count <= based) return;
+  // One model call is the expensive thing here, so a large discussion waits for
+  // two new comments before paying for another summary, and nothing regenerates
+  // more than once a minute.
+  const fresh = count - based;
+  const needed = count >= 12 ? 2 : 1;
+  if (fresh < needed) return;
   const age = Date.now() - (s?.generatedAt || 0);
-  if (age < 20000) {
+  if (age < 60000) {
     clearTimeout(retryTimer);
-    retryTimer = setTimeout(() => maybeRefresh(), 20000 - age + 400);
+    retryTimer = setTimeout(() => maybeRefresh(), 60000 - age + 500);
     return;
   }
   await runGeneration();
