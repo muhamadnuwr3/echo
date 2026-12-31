@@ -23,6 +23,7 @@ const ICON = {
 };
 
 const MIN_COMMENTS_FOR_SUMMARY = 3;
+const MIN_PARTICIPANTS_FOR_SUMMARY = 2;
 
 const state = {
   user: null, signedOut: false, screen: "feed", discussions: [],
@@ -49,7 +50,7 @@ const AV_COLORS = ["#0f766e", "#7a5af8", "#b54708", "#175cd3", "#c01048", "#0676
 function avatarFor(authorId, authorName) {
   const name = (authorName || "مستخدم").trim();
   const parts = name.split(/\s+/).filter(Boolean);
-  const initials = (parts[0]?.[0] || "؟") + (parts[1]?.[0] || "");
+  const initials = parts[0]?.[0] || "؟";
   let h = 0;
   for (const ch of (authorId || name)) h = (h * 31 + ch.charCodeAt(0)) % 9973;
   const a = el("div", "av", initials);
@@ -303,7 +304,8 @@ function renderSummary() {
   }
 
   // too young to summarise: say so plainly, and show how close it is
-  if (!s && count < MIN_COMMENTS_FOR_SUMMARY) {
+  const tooYoung = count < MIN_COMMENTS_FOR_SUMMARY || participantCount() < MIN_PARTICIPANTS_FOR_SUMMARY;
+  if (!s && tooYoung) {
     const box = el("div", "sum-empty");
     const dots = el("div", "dots");
     for (let i = 0; i < MIN_COMMENTS_FOR_SUMMARY; i++) {
@@ -312,8 +314,10 @@ function renderSummary() {
       dots.append(d);
     }
     box.append(dots);
-    box.append(el("p", null, "الملخص بيبدأ لما يبقى فيه ٣ تعليقات على الأقل، عشان يبقى فيه كلام حقيقي يتلخص."));
-    box.append(el("small", null, `فاضل ${MIN_COMMENTS_FOR_SUMMARY - count} تعليق`));
+    box.append(el("p", null, "الملخص بيبدأ لما يبقى فيه ٣ تعليقات من شخصين مختلفين على الأقل، عشان يبقى فيه كلام حقيقي يتلخص."));
+    const left = Math.max(0, MIN_COMMENTS_FOR_SUMMARY - count);
+    const voices = participantCount() < MIN_PARTICIPANTS_FOR_SUMMARY ? "ومحتاج كمان مشارك تاني" : "";
+    box.append(el("small", null, left ? `فاضل ${left} تعليق ${voices}`.trim() : "محتاج مشارك تاني عشان يبدأ"));
     panel.append(box);
     return;
   }
@@ -358,8 +362,14 @@ function renderSummary() {
   if (s.agreements?.length) {
     panel.append(section("agree", "نقاط الاتفاق", s.agreements.map((a) => pointRow(a.text, a.commentIds, "agree")), s.agreements.length));
   }
-  if (s.disagreements?.length) {
-    panel.append(section("disagree", "نقاط الاختلاف", s.disagreements.map((a) => pointRow(a.text, a.commentIds, "disagree")), s.disagreements.length));
+  let disagreements = s.disagreements || [];
+  if (!disagreements.length && s.clusters?.length) {
+    disagreements = s.clusters
+      .filter((c) => c.stance === "disagree")
+      .map((c) => ({ text: c.gist || (state.tab === "egyptian" ? c.labelEg : c.label), commentIds: c.commentIds }));
+  }
+  if (disagreements.length) {
+    panel.append(section("disagree", "نقاط الاختلاف", disagreements.map((a) => pointRow(a.text, a.commentIds, "disagree")), disagreements.length));
   }
   if (s.clusters?.length) {
     const rows = s.clusters.map((c) => {
@@ -376,7 +386,11 @@ function renderSummary() {
     panel.append(section("cluster", "تعليقات متشابهة اتجمعت", rows, s.clusters.length));
   }
 
-  if (active.points?.length) {
+  // The three sections above already carry the substance. The raw point list is
+  // only a fallback for a summary that produced nothing else.
+  const hasSections = (s.topOpinions?.length || 0) + (s.agreements?.length || 0) +
+    (disagreements.length || 0) + (s.clusters?.length || 0);
+  if (!hasSections && active.points?.length) {
     panel.append(section("repeat", "نقاط من الملخص", active.points.map((p) => pointRow(p.text, p.commentIds)), active.points.length));
   }
 
@@ -524,6 +538,7 @@ async function maybeRefresh() {
   if (!aiEnabled || state.signedOut) return;
   const count = state.comments.length;
   if (count < MIN_COMMENTS_FOR_SUMMARY) return;
+  if (participantCount() < MIN_PARTICIPANTS_FOR_SUMMARY) return;
   const s = state.summary;
   const based = s?.basedOnCount || 0;
   if (count <= based) return;
