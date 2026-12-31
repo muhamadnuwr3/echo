@@ -1,5 +1,5 @@
 import {
-  watchAuth, signUp, signIn, signOutUser, setAuthName,
+  watchAuth, signUp, signIn, signOutUser, setAuthName, ensureUserDoc,
   watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
   watchSummary, lockSummary, saveSummary, releaseLock,
   watchUser, watchUsers, updateProfileFields, claimUsername,
@@ -109,7 +109,7 @@ $("#auth-form").addEventListener("submit", async (e) => {
       if (name.length < 2) throw new Error("اكتب اسمك الأول");
       await signUp(email, pass, name);
     } else {
-      await signIn(email, pass);
+      await ensureUserDoc(await signIn(email, pass));
     }
   } catch (ex) {
     err.textContent = friendlyAuthError(ex);

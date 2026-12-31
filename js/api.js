@@ -39,6 +39,19 @@ export async function signUp(email, password, displayName) {
   return cred.user;
 }
 
+// An account can exist in Auth without a profile document: a sign-up whose
+// write failed, or an account created another way. Self-heal on sign-in so the
+// profile is never missing.
+export async function ensureUserDoc(user) {
+  const ref = doc(db, "users", user.uid);
+  const snap = await getDoc(ref);
+  if (snap.exists()) return { id: snap.id, ...snap.data() };
+  const displayName = (user.displayName || (user.email || "عضو").split("@")[0]).slice(0, 60) || "عضو";
+  const data = { displayName, createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+  await setDoc(ref, data);
+  return { id: user.uid, ...data, displayName };
+}
+
 export async function signIn(email, password) {
   return (await signInWithEmailAndPassword(auth, email, password)).user;
 }
