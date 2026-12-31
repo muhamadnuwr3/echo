@@ -12,7 +12,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebas
 import {
   getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
   signInWithEmailAndPassword, signOut, updateProfile,
-  sendEmailVerification, reload
+  sendEmailVerification, reload, deleteUser
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
@@ -928,3 +928,49 @@ export async function refreshVerification() {
   await reload(u);
   return Boolean(u.emailVerified);
 }
+
+/* -------------------------- leaving the place ---------------------------
+// Deleting an account is a real deletion, not a request: the person clears
+// their own profile, settings, sessions, saved discussions, notifications,
+// votes and blocks, then removes the login itself. Discussions and comments
+// stay, without a name, because they are already part of someone else's
+// conversation. Every step is best-effort and independent, so one stubborn
+// document cannot leave the account half gone.
+*/
+export async function deleteAccountData(uid, handle) {
+  const tried = [];
+  const nuke = async (label, ref) => { tried.push(label); try { await deleteDoc(ref); } catch (e) { /* already gone */ } };
+  const nukeCollection = async (label, coll) => {
+    try {
+      const snap = await getDocs(query(coll, limit(200)));
+      for (const d of snap.docs) await nuke(label, d.ref);
+    } catch (e) { /* unreadable: nothing to clear */ }
+  };
+
+  for (const sub of ["sessions", "prefs", "media", "following", "followers"]) {
+    await nukeCollection(sub, collection(db, "users", uid, sub));
+  }
+  await nukeCollection("notifications", collection(db, "notifications", uid, "items"));
+  await nukeCollection("bookmarks", collection(db, "bookmarks", uid, "items"));
+  await nukeCollection("blocks", collection(db, "blocks", uid, "targets"));
+
+  // A vote lives under the discussion it was cast in, so every discussion has
+  // to be visited. Reading the list is public, so this needs no extra access.
+  try {
+    const posts = await getDocs(query(collection(db, "posts"), limit(500)));
+    for (const p of posts.docs) await nuke("vote", doc(db, "posts", p.id, "votes", uid));
+  } catch (e) { /* nothing readable */ }
+
+  if (handle) await nuke("handle", doc(db, "usernames", handle));
+  await nuke("profile", doc(db, "users", uid));
+  return tried.length;
+}
+
+// The login itself. Firebase refuses this when the session is old, and says so
+// with its own code, which the caller turns into plain Arabic.
+export async function deleteAuthAccount() {
+  const u = auth.currentUser;
+  if (!u) throw new Error("مفيش حساب مسجّل");
+  await deleteUser(u);
+}
+

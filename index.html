@@ -451,6 +451,23 @@
   ::placeholder{color:var(--muted-2);opacity:1}
   .card.visitor .post-title{color:var(--ink-strong)}
 
+  /* ---- the first thing a visitor sees when there is nothing yet ---- */
+  .empty-first{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:18px 16px;margin:6px 0 14px}
+  .empty-first .ef-title{font-size:17px;font-weight:800;margin-bottom:8px}
+  .empty-first .ef-text{font-size:14px;line-height:1.9;color:var(--muted);margin-bottom:8px}
+  .empty-first .ef-cta{width:100%;margin-top:6px}
+  /* a song on a picture: small, quiet, never automatic */
+  .music-card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin:0 0 12px}
+  .music-head{display:flex;align-items:center;gap:8px}
+  .music-note{font-size:15px;line-height:1;color:#8a5cf6}
+  .music-title{flex:1;font-size:13px;font-weight:700;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .music-play{padding:6px 12px;font-size:13px}
+  .music-frame{margin-top:8px}
+  .music-frame iframe{width:100%;height:120px;border-radius:10px;display:block;background:#000}
+  .ack-row{display:flex;align-items:center;gap:8px;font-size:13.5px;margin:6px 0 2px}
+  .ack-row input{width:18px;height:18px;accent-color:#d92d20}
+  .danger-btn{background:#d92d20;border-color:#d92d20;color:#fff}
+  .danger-btn[disabled]{opacity:.5}
   /* ---- legal pages, the verification banner, and sessions ---- */
   .legal{font-size:14px;line-height:1.9;color:var(--ink)}
   .legal h2{font-size:15px;margin:18px 0 6px}
@@ -939,6 +956,7 @@
       <button class="btn" id="profile-action" type="button" hidden></button>
       <button class="btn ghost" id="profile-settings" type="button" hidden>الإعدادات</button>
     </div>
+    <div class="music-card" id="profile-music" hidden></div>
     <h1 class="profile-name" id="profile-name"></h1>
     <div class="profile-handle" id="profile-handle"></div>
     <p class="profile-bio" id="profile-bio"></p>
@@ -1060,10 +1078,28 @@
     <div class="field-hint">حروف إنجليزية صغيرة وأرقام و _ ، من ٣ لـ ٢٠ حرف. الاسم مش بيتغير بعد الحفظ.</div>
     <label for="edit-bio">نبذة</label>
     <textarea id="edit-bio" rows="2" maxlength="300" placeholder="اكتب عن نفسك في سطرين…"></textarea>
+    <label for="edit-music">أغنية على صورتك (اختياري)</label>
+    <input id="edit-music" type="text" dir="ltr" maxlength="300" placeholder="https://youtube.com/watch?v=…" />
+    <div class="field-hint">لينك يوتيوب أو ساوندكلاود بس. مفيش رفع ملفات موسيقى، والصوت مش بيتخزن عندنا: احنا بنعرض اللينك بس. اللي بيحط اللينك مسؤول عنه وعن أي حقوق فيه.</div>
+    <div class="img-status" id="edit-music-status"></div>
     <div class="err" id="edit-error"></div>
     <div class="modal-actions">
       <button class="btn-ghost" type="button" id="edit-cancel">إلغاء</button>
       <button class="btn" type="button" id="edit-save">حفظ</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="delete-modal" hidden>
+  <div class="modal-card">
+    <h2 style="margin:0 0 8px;font-size:17px">حذف حسابي</h2>
+    <p class="legal-note" style="margin:0 0 8px">ده مش بيترجع. اللي بيتمسح: دخولك، واسمك، وصورتك من حسابك، ونبذتك، وإعداداتك، والأجهزة اللي مسجّلة، ومحفوظاتك، وتنبيهاتك، وتصويتاتك.</p>
+    <p class="legal-note" style="margin:0 0 8px">اللي بيفضل: نقاشاتك وتعليقاتك، من غير اسمك، لأنها بقت جزء من نقاش ناس تانية. وصورة ملفك ممكن تفضل متخزنة على خدمة الصور (Cloudinary) لحد ما تتشال منها، ولو عايز تتشال اكتب طلب من شاشة الإبلاغات.</p>
+    <label class="ack-row"><input type="checkbox" id="delete-ack" /> فاهم إن ده مش بيترجع</label>
+    <div class="err" id="delete-error"></div>
+    <div class="modal-actions">
+      <button class="btn-ghost" type="button" id="delete-cancel">إلغاء</button>
+      <button class="btn danger-btn" type="button" id="delete-confirm" disabled>حذف حسابي نهائيًا</button>
     </div>
   </div>
 </div>

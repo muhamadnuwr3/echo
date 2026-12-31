@@ -16,7 +16,8 @@ import {
   watchSessions, watchMySession, startSession, touchSession, endSession, clearAllSessions,
   sendVerification, refreshVerification,
   watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
-  watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs
+  watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs,
+  deleteAccountData, deleteAuthAccount
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion, translateText } from "./ai.js";
 import * as storage from "./storage.js";
@@ -321,7 +322,8 @@ function renderCommunities() {
   list.innerHTML = "";
   $("#comm-new").hidden = !state.user;
   if (!state.communities.length) {
-    list.append(el("div", "empty", "لسه مفيش مجتمعات. اعمل أول واحد."));
+    list.append(el("div", "empty", "مفيش مجتمعات لسه."));
+    list.append(el("div", "empty", "المجتمع بيجمع نقاشات في موضوع واحد، زي «تطوير الواجهات». اعمل واحد وابعت اللينك."));
     return;
   }
   state.communities.forEach((c) => {
@@ -1013,6 +1015,9 @@ on("#ask-form", "submit", async (e) => {
 });
 
 function show(screen) {
+  // A song on someone's picture stops the moment you leave the page: the player
+  // is removed from the page, not paused, so nothing keeps playing behind you.
+  if (state.screen === "profile" && screen !== "profile") stopProfileMusic();
   state.screen = screen;
   ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation",
    "explore", "saved", "settings", "rooms", "room", "terms", "privacy"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
@@ -1126,7 +1131,23 @@ function renderFeed() {
     list.append(banner);
   }
   if (!state.discussions.length) {
-    list.append(el("div", "empty", "لسه مفيش نقاش. ابدأ أول واحد."));
+    const box = el("div", "empty-first");
+    box.append(el("div", "ef-title", "لسه مفيش نقاش هنا."));
+    box.append(el("div", "ef-text",
+      "المكان ده بيتعمل نقاش واحد في المرة: حد يسأل سؤال، الناس ترد عليه، وإيكو يلخّص اللي اتقال ويوريك مين قال إيه."));
+    box.append(el("div", "ef-text", "ابدأ أول واحد، وابعت اللينك لحد يرد عليك."));
+    if (!state.signedOut) {
+      const cta = el("button", "btn ef-cta", "ابدأ أول نقاش");
+      cta.type = "button";
+      cta.addEventListener("click", () => openComposer(null));
+      box.append(cta);
+    } else {
+      const cta = el("button", "btn ef-cta", "سجّل دخولك وابدأ نقاش");
+      cta.type = "button";
+      cta.addEventListener("click", () => show("auth"));
+      box.append(cta);
+    }
+    list.append(box);
     return;
   }
   state.discussions.filter((d) => !d.hidden).forEach((d) => {
@@ -1912,6 +1933,95 @@ function profilePostCard(d) {
   return card;
 }
 
+/* ------------------- a song on a picture, by link only -------------------
+// The picture is ours; the music is never hosted here. A person may attach one
+// link, YouTube or SoundCloud, and it plays only when tapped. Nothing is
+// downloaded, copied or searched for: the link is theirs and stays theirs.
+*/
+const MUSIC_HOSTS = {
+  youtube: ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"],
+  soundcloud: ["soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"]
+};
+
+function parseMusicLink(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return { empty: true };
+  let url;
+  try { url = new URL(text); } catch { return { error: "اللينك مش صحيح. الصق لينك كامل بيبدأ بـ https://" }; }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return { error: "اللينك مش صحيح. الصق لينك كامل بيبدأ بـ https://" };
+  }
+  const host = url.hostname.toLowerCase();
+  if (MUSIC_HOSTS.youtube.includes(host)) {
+    let id = url.searchParams.get("v") || "";
+    if (!id) {
+      const parts = url.pathname.split("/").filter(Boolean);
+      if (host === "youtu.be" && parts[0]) id = parts[0];
+      else if (parts[0] === "shorts" && parts[1]) id = parts[1];
+      else if (parts[0] === "embed" && parts[1]) id = parts[1];
+      else if (parts[0] === "live" && parts[1]) id = parts[1];
+    }
+    if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) {
+      return { error: "اللينك يوتيوب بس من غير فيديو. افتح الفيديو، دوس مشاركة، وانسخ اللينك." };
+    }
+    return {
+      host: "youtube",
+      url: `https://www.youtube.com/watch?v=${id}`,
+      embed: `https://www.youtube.com/embed/${id}?rel=0&modestbranding=1`,
+      label: "يوتيوب"
+    };
+  }
+  if (MUSIC_HOSTS.soundcloud.includes(host)) {
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length < 2) {
+      return { error: "لينك ساوندكلاود لازم يكون لتراك أو قائمة، مش للصفحة الرئيسية." };
+    }
+    return {
+      host: "soundcloud",
+      url: url.href,
+      embed: `https://w.soundcloud.com/player/?url=${encodeURIComponent(url.href)}&auto_play=false&show_comments=false&hide_related=true&visual=false`,
+      label: "ساوندكلاود"
+    };
+  }
+  return { error: `يوتيوب أو ساوندكلاود بس. اللينك ده من ${host} ومش مدعوم.` };
+}
+
+function stopProfileMusic() {
+  const box = $("#profile-music");
+  if (box) { box.innerHTML = ""; box.hidden = true; }
+}
+
+function renderProfileMusic(u) {
+  const box = $("#profile-music");
+  if (!box) return;
+  box.innerHTML = "";
+  const m = u && u.music;
+  if (!m || !m.embed) { box.hidden = true; return; }
+  box.hidden = false;
+  const head = el("div", "music-head");
+  head.append(el("span", "music-note", "♪"));
+  head.append(el("div", "music-title", "أغنية على الصورة · " + (m.label || (m.host === "youtube" ? "يوتيوب" : "ساوندكلاود"))));
+  const play = el("button", "btn ghost music-play", "شغّل");
+  play.type = "button";
+  play.setAttribute("aria-label", "تشغيل الأغنية اللي على الصورة");
+  head.append(play);
+  box.append(head);
+  const holder = el("div", "music-frame");
+  box.append(holder);
+  play.addEventListener("click", () => {
+    if (holder.querySelector("iframe")) { holder.innerHTML = ""; play.textContent = "شغّل"; return; }
+    const frame = document.createElement("iframe");
+    frame.src = m.embed;
+    frame.title = "أغنية على صورة الحساب";
+    frame.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+    frame.setAttribute("loading", "lazy");
+    frame.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    frame.style.border = "0";
+    holder.append(frame);
+    play.textContent = "اقفل";
+  });
+}
+
 function renderProfile() {
   const u = state.profileUser || {};
   const isMe = Boolean(state.user && state.user.uid === state.profileUid);
@@ -1932,6 +2042,7 @@ function renderProfile() {
   ensureProfileMedia(u);
   const cov = $("#profile-cover");
   cov.style.backgroundImage = state.profileCover ? `url("${state.profileCover}")` : "";
+  renderProfileMusic(missing ? null : u);
 
   const stats = $("#profile-stats");
   stats.innerHTML = "";
@@ -1991,7 +2102,7 @@ function renderProfile() {
 
   const list = $("#profile-posts");
   list.innerHTML = "";
-  if (!state.profilePosts.length) list.append(el("div", "profile-empty", "لسه مفيش نقاشات من الشخص ده."));
+  if (!state.profilePosts.length) list.append(el("div", "profile-empty", "مفيش نقاشات من الحساب ده لسه. أول نقاش بيكتبه هيظهر هنا."));
   state.profilePosts.forEach((d) => list.append(profilePostCard(d)));
 }
 
@@ -2004,6 +2115,10 @@ function openEdit() {
   $("#edit-name").value = u.displayName || state.user.displayName || "";
   $("#edit-username").value = u.username || "";
   $("#edit-bio").value = u.bio || "";
+  const mf = $("#edit-music");
+  if (mf) mf.value = (u.music && u.music.url) || "";
+  const mm = $("#edit-music-status");
+  if (mm) { mm.textContent = ""; mm.className = "img-status"; }
   state.editPhoto = null; state.editCover = null;
   const st = $("#edit-img-status");
   st.textContent = ""; st.className = "img-status";
@@ -2044,6 +2159,24 @@ async function handlePick(input, kind) {
     st.textContent = "مش عارف أقرا الصورة دي.";
   }
 }
+const musicField = $("#edit-music");
+if (musicField) {
+  const check = () => {
+    const st = $("#edit-music-status");
+    if (!st) return;
+    const res = parseMusicLink(musicField.value);
+    if (res.empty) { st.textContent = ""; st.className = "img-status"; return; }
+    if (res.error) { st.textContent = res.error; st.className = "img-status bad"; return; }
+    st.textContent = `تمام: ${res.label} — ${res.url}`;
+    st.className = "img-status ok";
+  };
+  musicField.addEventListener("blur", check);
+  musicField.addEventListener("input", () => {
+    const st = $("#edit-music-status");
+    if (st && st.classList.contains("bad")) { st.textContent = ""; st.className = "img-status"; }
+  });
+}
+
 on("#edit-photo-file", "change", (e) => handlePick(e.target, "photo"));
 on("#edit-cover-file", "change", (e) => handlePick(e.target, "cover"));
 
@@ -2076,6 +2209,18 @@ on("#edit-save", "click", async () => {
       }
     }
     const fields = { displayName: name, bio, username: handle || "" };
+    // A bad link is refused with a reason, never quietly dropped.
+    const musicInput = $("#edit-music");
+    if (musicInput) {
+      const res = parseMusicLink(musicInput.value);
+      if (res.error) {
+        err.textContent = res.error;
+        const st = $("#edit-music-status");
+        if (st) { st.textContent = res.error; st.className = "img-status bad"; }
+        return;
+      }
+      fields.music = res.empty ? null : { url: res.url, host: res.host, label: res.label, embed: res.embed };
+    }
     if (state.editPhoto) {
       const pic = await storage.putProfilePhoto(uid, state.editPhoto);
       fields.photo = pic.photo;
@@ -2340,7 +2485,8 @@ function renderSaved() {
   if (!state.user) { list.append(el("div", "empty", "سجّل دخولك عشان تحفظ نقاشات.")); return; }
   const rows = state.savedPosts.filter((p) => state.bookmarks.has(p.id));
   if (!rows.length) {
-    list.append(el("div", "empty", "لسه مفيش حاجة محفوظة. دوس علامة الحفظ في أي نقاش."));
+    list.append(el("div", "empty", "مفيش حاجة محفوظة لسه."));
+    list.append(el("div", "empty", "أي نقاش تحب ترجع له، دوس علامة الحفظ اللي جنبه، وهتلاقيه هنا ومحدش غيرك بيشوفه."));
     return;
   }
   rows.forEach((d) => {
@@ -2379,7 +2525,10 @@ function renderExplore() {
 
   head("الأكتر نقاشاً");
   const most = [...posts].sort((a, b) => (b.commentCount || 0) - (a.commentCount || 0)).slice(0, 5);
-  if (!most.length) box.append(el("div", "empty", "لسه مفيش نقاشات."));
+  if (!most.length) {
+    box.append(el("div", "empty", "مفيش حاجة نستكشفها لسه."));
+    box.append(el("div", "empty", "أول ما يبقى فيه نقاشات، هتلاقي هنا الأكتر كلام، والمواضيع اللي بتتكرر، والمجتمعات اللي بتكبر."));
+  }
   most.forEach((d) => {
     const row = el("button", "explore-row");
     row.type = "button";
@@ -2543,6 +2692,19 @@ function renderSettings() {
   box.append(nameRow);
 
   renderSessions();
+
+  // Leaving for good. This is a real deletion, not a request to the owner: the
+  // profile, settings, sessions, saves and notifications go, then the login.
+  const leaveRow = el("div", "set-row");
+  const lv = el("div", null);
+  lv.append(el("div", "lbl", "حذف حسابي"));
+  lv.append(el("div", "hint", "بيمسح دخولك وبروفايلك وإعداداتك ومحفوظاتك. نقاشاتك وتعليقاتك بتفضل من غير اسمك."));
+  const lvBtn = el("button", "btn ghost danger-btn", "حذف");
+  lvBtn.type = "button";
+  lvBtn.addEventListener("click", () => openDeleteAccount());
+  leaveRow.append(lv, lvBtn);
+  box.append(leaveRow);
+
   const out = el("button", "btn ghost", "تسجيل الخروج");
   out.type = "button";
   out.addEventListener("click", () => signOutUser());
@@ -2573,6 +2735,58 @@ function watchVotesFor(postId) {
     if (state.screen === "post" && state.postId === postId) renderPoll();
   });
 }
+
+/* ------------------------- leaving, for real --------------------------- */
+function openDeleteAccount() {
+  const mod = $("#delete-modal");
+  if (!mod) return;
+  const ack = $("#delete-ack");
+  if (ack) ack.checked = false;
+  const btn = $("#delete-confirm");
+  if (btn) { btn.disabled = true; btn.textContent = "حذف حسابي نهائيًا"; }
+  const errBox = $("#delete-error");
+  if (errBox) errBox.textContent = "";
+  mod.hidden = false;
+}
+
+on("#delete-cancel", "click", () => { const m = $("#delete-modal"); if (m) m.hidden = true; });
+on("#delete-ack", "change", (e) => {
+  const btn = $("#delete-confirm");
+  if (btn) btn.disabled = !e.target.checked;
+});
+
+on("#delete-confirm", "click", async () => {
+  if (!state.user) return;
+  const ack = $("#delete-ack");
+  if (!ack || !ack.checked) return;
+  const btn = $("#delete-confirm");
+  const errBox = $("#delete-error");
+  btn.disabled = true;
+  btn.textContent = "بنمسح…";
+  if (errBox) errBox.textContent = "";
+  const uid = state.user.uid;
+  const handle = ((state.users[uid] && state.users[uid].username) || "").trim();
+  try {
+    await deleteAccountData(uid, handle);
+    await deleteAuthAccount();
+    try { stopWatching(); } catch {}
+    try { localStorage.clear(); } catch {}
+    state.profileUid = null; state.profileUser = null; state.profilePhoto = null;
+    const m = $("#delete-modal"); if (m) m.hidden = true;
+    show("feed");
+    alert("حسابك اتمسح. نقاشاتك وتعليقاتك لسه موجودة، من غير اسمك.");
+  } catch (ex) {
+    const code = ex?.code || "";
+    if (errBox) {
+      errBox.textContent = code === "auth/requires-recent-login"
+        ? "جوجل بيطلب إنك تدخل تاني قبل الحذف. اخرج، سجّل دخولك من جديد، وبعدين اضغط حذف تاني."
+        : (ex?.message || "الحذف مامشيش، جرّب تاني.");
+    }
+  } finally {
+    btn.disabled = !(ack && ack.checked);
+    btn.textContent = "حذف حسابي نهائيًا";
+  }
+});
 
 /* ======================= stage G: moderation tools ======================= */
 on("#mod-filter", "change", (e) => { state.modFilter = e.target.value; renderModeration(); });
@@ -2742,7 +2956,11 @@ function renderRooms() {
   const list = $("#rooms-list");
   if (!list) return;
   list.innerHTML = "";
-  if (!state.rooms.length) { list.append(el("div", "empty", "لسه مفيش غرف. افتح أول واحدة.")); return; }
+  if (!state.rooms.length) {
+    list.append(el("div", "empty", "مفيش غرف مفتوحة دلوقتي. الغرفة نقاش بيكتب فيه الناس في نفس اللحظة، نص بس."));
+    list.append(el("div", "empty", "افتح غرفة وابعت اللينك، وأي حد يفتحه يكتب معاك."));
+    return;
+  }
   state.rooms.forEach((r) => {
     const card = el("div", "post-card");
     card.setAttribute("role", "button");
@@ -3047,6 +3265,7 @@ const LEGAL = {
     ["المحتوى بتاعك", "انت بتحتفظ بملكية كلامك. لما تنشر، انت بتدّي المنصة حق إنها تعرضه وبتخزنه عشان تشتغل الخدمة، وده بس."],
     ["الإشراف", "صاحب الموقع يقدر يخفي محتوى أو يشيله أو يوقف حساب، بسبب مكتوب ومسجّل. الإيقاف ممكن يكون لمدة أو دائم."],
     ["الذكاء الاصطناعي", "الملخصات والأسئلة والترجمة بتتولد آليًا من كلام المشاركين. مش أحكام، ومش آراء المنصة، وممكن تغلط. المصادر بتتعرض عشان تراجعها بنفسك."],
+    ["الأغاني على الصورة", "لو حطيت لينك أغنية على صورتك، انت المسؤول عنه وعن أي حقوق فيه، مش المنصة. المنصة بتعرض اللينك بس، ومش بتخزن الصوت ولا بتنزّله."],
     ["الاستطلاعات", "نتايج التصويت بتعبّر عن اللي شاركوا بس، مش عن كل الناس، ومش معناها إن الرأي الأكتر صح."],
     ["إيقاف الخدمة", "المنصة ممكن تتغير أو تتوقف. بنحاول ننبه قبل أي حاجة كبيرة، لكن مفيش ضمان إن الخدمة هتفضل شغالة للأبد."],
     ["التواصل", "أي شكوى أو طلب بيتبعت من شاشة الإبلاغات جوه الموقع، وبتوصل لصاحب الموقع."]
@@ -3054,14 +3273,14 @@ const LEGAL = {
   privacy: [
     ["مسودة للمراجعة", "النص ده مسودة، ومحتاج مراجعة صاحب الموقع قبل النشر. مش استشارة قانونية."],
     ["إيه اللي بنجمعه", "الإيميل والباسورد (الباسورد مشفّر ومحدش بيشوفه)، والاسم اللي تختاره، والصورة لو حطيتها، والنقاشات والتعليقات واللايكات والرسائل اللي بتكتبها، والتصويتات، والإبلاغات اللي بتبعتها، وبيانات تقنية بسيطة زي نوع الجهاز ووقت آخر ظهور."],
-    ["إيه اللي بيبان للناس", "اسمك وصورتك ونقاشاتك وتعليقاتك وردودك ولايكاتك وتصويتاتك في الاستطلاعات، وأي حاجة تنشرها في مجتمع. القصص بتختفي بعد ٢٤ ساعة."],
+    ["إيه اللي بيبان للناس", "اسمك وصورتك ونقاشاتك وتعليقاتك وردودك ولايكاتك وتصويتاتك في الاستطلاعات، وأي حاجة تنشرها في مجتمع، ولينك الأغنية لو حطيت واحد على صورتك. القصص بتختفي من العرض بعد ٢٤ ساعة."],
     ["إيه اللي بيبقى خاص", "الرسائل الخاصة بتشوفها انت والطرف التاني بس، والإبلاغات بيشوفها صاحب الموقع بس، والمحفوظات والإعدادات والجلسات بتاعتك انت بس. لو مسحت رسالة «من عندك»، بتختفي من شاشتك وبتفضل عند الطرف التاني."],
     ["الذكاء الاصطناعي", "لما تطلب ملخص أو سؤال أو ترجمة، بيتبعت نص النقاش لخدمة Gemini من جوجل عشان ترد. مش بيتبعت إيميلك ولا باسوردك. الردود بتتخزن مع النقاش عشان تظهر لكل اللي بيقرا."],
     ["الصور والصوت", "الصور والتسجيلات بتترفع لـCloudinary، والملفات بتتصغّر على جهازك قبل الرفع. الصوت محدود بدقيقة."],
-    ["مين بيشوف بياناتك", "محدش بيبيع بياناتك. مفيش إعلانات موجهة. الخدمات اللي بتشتغل معانا هي Firebase من جوجل للتخزين والدخول، وGemini للذكاء الاصطناعي، وCloudinary للصور والصوت."],
-    ["مدة الاحتفاظ", "بنحتفظ بالمحتوى طول ما الحساب موجود. القصص بتختفي بعد ٢٤ ساعة، والإشعارات بتتشال لما تقراها."],
-    ["حذف حسابك", "تقدر تطلب حذف حسابك من شاشة الإعدادات. الحذف بيشيل حساب الدخول وبياناتك الشخصية. نقاشاتك وتعليقاتك ممكن تفضل معروضة من غير اسمك، لأنها بقت جزء من نقاش ناس تانية، ولو عايز تشيلها كلها اكتب ده في الطلب."],
-    ["حقوقك", "تقدر تطلب نسخة من بياناتك، أو تصححها، أو تطلب حذفها، من شاشة الإبلاغات أو من الإعدادات."],
+    ["مين بيشوف بياناتك", "محدش بيبيع بياناتك. مفيش إعلانات موجهة. الخدمات اللي بتشتغل معانا هي Firebase من جوجل للتخزين والدخول، وخدمات جوجل (Gemini وApps Script) للذكاء الاصطناعي، وCloudinary للصور والصوت."],
+    ["مدة الاحتفاظ", "بنحتفظ بالمحتوى طول ما الحساب موجود. القصص بتختفي من العرض بعد ٢٤ ساعة، والإشعارات بتتحوّل لمقروءة لما تفتحها."],
+    ["حذف حسابك", "من شاشة الإعدادات، «حذف حسابي» بيمسح حساب الدخول والبروفايل والإعدادات والأجهزة والمحفوظات والتنبيهات والتصويتات. نقاشاتك وتعليقاتك بتفضل معروضة من غير اسمك، لأنها بقت جزء من نقاش ناس تانية. وصورة ملفك بتتشال من حسابك، لكن الملف نفسه ممكن يفضل متخزن على خدمة الصور، ولو عايز يتشال اكتب طلب من شاشة الإبلاغات."],
+    ["حقوقك", "تقدر تطلب نسخة من بياناتك أو تصحيحها أو حذفها من شاشة الإبلاغات، والطلب بيوصل لصاحب الموقع. الحذف الكامل لحسابك تقدر تعمله بنفسك من الإعدادات."],
     ["الأطفال", "المنصة مش للأطفال تحت ١٣ سنة."]
   ]
 };
