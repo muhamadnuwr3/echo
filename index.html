@@ -18,6 +18,7 @@
 <meta name="twitter:title" content="إيكو · ECHO من WASLA">
 <meta name="twitter:description" content="إيكو من WASLA: نقاشات عربية بتلخّص آراء الناس في كل موضوع، وكل ملخّص موصول بتعليقاته الأصلية.">
 <meta name="twitter:image" content="https://muhamadnuwr3.github.io/echo/og-preview.png">
+<meta name="theme-color" content="#0b0710" />
 <link rel="icon" href="icons/icon-32.png" sizes="32x32" />
 <link rel="icon" href="icons/icon-192.png" sizes="192x192" />
 <link rel="apple-touch-icon" href="icons/icon-180.png" />
@@ -1112,6 +1113,11 @@
     <p class="legal-note" style="margin:0 0 8px">ده مش بيترجع. اللي بيتمسح: دخولك، واسمك، وصورتك من حسابك، ونبذتك، وإعداداتك، والأجهزة اللي مسجّلة، ومحفوظاتك، وتنبيهاتك، وتصويتاتك.</p>
     <p class="legal-note" style="margin:0 0 8px">اللي بيفضل: نقاشاتك وتعليقاتك، من غير اسمك، لأنها بقت جزء من نقاش ناس تانية. وصورة ملفك ممكن تفضل متخزنة على خدمة الصور (Cloudinary) لحد ما تتشال منها، ولو عايز تتشال اكتب طلب من شاشة الإبلاغات.</p>
     <label class="ack-row"><input type="checkbox" id="delete-ack" /> فاهم إن ده مش بيترجع</label>
+    <div id="delete-pass-row" hidden>
+      <p class="legal-note" style="margin:6px 0 4px">جوجل محتاج يتأكد إنك انت قبل الحذف. اكتب باسوردك وكمّل.</p>
+      <input id="delete-pass" type="password" dir="ltr" autocomplete="current-password" placeholder="الباسورد" />
+      <button class="btn ghost" type="button" id="delete-reauth" style="margin-top:8px">تأكيد الباسورد وكمّل</button>
+    </div>
     <div class="err" id="delete-error"></div>
     <div class="modal-actions">
       <button class="btn-ghost" type="button" id="delete-cancel">إلغاء</button>

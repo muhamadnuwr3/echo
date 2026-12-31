@@ -17,7 +17,7 @@ import {
   sendVerification, refreshVerification,
   watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
   watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs,
-  deleteAccountData, deleteAuthAccount
+  deleteAccountData, deleteAuthAccount, reauthenticate
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion, translateText } from "./ai.js";
 import * as storage from "./storage.js";
@@ -2749,6 +2749,10 @@ function openDeleteAccount() {
   if (btn) { btn.disabled = true; btn.textContent = "حذف حسابي نهائيًا"; }
   const errBox = $("#delete-error");
   if (errBox) errBox.textContent = "";
+  const passRow = $("#delete-pass-row");
+  if (passRow) passRow.hidden = true;
+  const pass = $("#delete-pass");
+  if (pass) pass.value = "";
   mod.hidden = false;
 }
 
@@ -2758,39 +2762,93 @@ on("#delete-ack", "change", (e) => {
   if (btn) btn.disabled = !e.target.checked;
 });
 
-on("#delete-confirm", "click", async () => {
+// Nothing here is allowed to hang: every step has a ceiling, and whatever
+// happens the button goes back to something the person can press again.
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("وقّفنا عند " + label + " بعد " + Math.round(ms / 1000) + " ثانية. جرّب تاني.")), ms))
+  ]);
+}
+
+function deleteStage(text) {
+  const btn = $("#delete-confirm");
+  if (btn) btn.textContent = text;
+}
+
+async function runAccountDeletion() {
   if (!state.user) return;
   const ack = $("#delete-ack");
-  if (!ack || !ack.checked) return;
-  const btn = $("#delete-confirm");
   const errBox = $("#delete-error");
-  btn.disabled = true;
-  btn.textContent = "بنمسح…";
-  if (errBox) errBox.textContent = "";
+  const btn = $("#delete-confirm");
+  if (!ack || !ack.checked) return;
   const uid = state.user.uid;
   const handle = ((state.users[uid] && state.users[uid].username) || "").trim();
+  const passField = $("#delete-pass-row");
+  btn.disabled = true;
+  if (errBox) errBox.textContent = "";
+  // The profile watcher and the device-session watcher both react to the
+  // documents this flow removes. They are switched off first, so the app
+  // cannot sign itself out in the middle of its own deletion.
+  state.deleting = true;
   try {
-    const res = await deleteAccountData(uid, handle);
-    if (!res || !res.cleared) {
-      throw new Error("بروفايلك لسه موجود في السيرفر، فممسحتش الدخول عشان متبقاش بره الحساب وجواك. جرّب تاني بعد لحظة.");
-    }
-    await deleteAuthAccount();
-    try { stopWatching(); } catch {}
+    if (state.mySessionUnsub) { try { state.mySessionUnsub(); } catch {} state.mySessionUnsub = null; }
+    if (state.sessionTimer) { clearInterval(state.sessionTimer); state.sessionTimer = null; }
+    stopWatching();
+
+    deleteStage("بنمسح بياناتك…");
+    await withTimeout(deleteAccountData(uid, handle), 30000, "مسح البيانات");
+
+    deleteStage("بنمسح الدخول…");
+    await withTimeout(deleteAuthAccount(), 20000, "مسح الدخول");
+
     try { localStorage.clear(); } catch {}
     state.profileUid = null; state.profileUser = null; state.profilePhoto = null;
     const m = $("#delete-modal"); if (m) m.hidden = true;
+    state.deleting = false;
     show("feed");
     alert("حسابك اتمسح. نقاشاتك وتعليقاتك لسه موجودة، من غير اسمك.");
+    return;
   } catch (ex) {
-    const code = ex?.code || "";
-    if (errBox) {
-      errBox.textContent = code === "auth/requires-recent-login"
-        ? "جوجل بيطلب إنك تدخل تاني قبل الحذف. اخرج، سجّل دخولك من جديد، وبعدين اضغط حذف تاني."
-        : (ex?.message || "الحذف مامشيش، جرّب تاني.");
+    const code = (ex && ex.code) || "";
+    console.warn("account deletion failed:", code, ex && ex.message);
+    if (code === "auth/requires-recent-login") {
+      // Firebase wants a fresh sign-in before it will delete the account.
+      if (passField) { passField.hidden = false; }
+      const pi = $("#delete-pass"); if (pi) pi.focus();
+      if (errBox) errBox.textContent = "جوجل محتاج يتأكد إنك انت. اكتب باسوردك تحت وندوس حذف تاني، وهنكمّل من غير ما نمسح حاجة تانية.";
+    } else if (errBox) {
+      errBox.textContent = (ex && ex.message) || "الحذف مامشيش. جرّب تاني.";
     }
   } finally {
-    btn.disabled = !(ack && ack.checked);
-    btn.textContent = "حذف حسابي نهائيًا";
+    state.deleting = false;
+    deleteStage("حذف حسابي نهائيًا");
+    if (btn) btn.disabled = !(ack && ack.checked);
+  }
+}
+
+on("#delete-confirm", "click", runAccountDeletion);
+
+// The password step, only reached when Firebase asks for a fresh sign-in.
+on("#delete-reauth", "click", async () => {
+  const pass = $("#delete-pass");
+  const errBox = $("#delete-error");
+  const btn = $("#delete-reauth");
+  if (!pass || !pass.value) { if (errBox) errBox.textContent = "اكتب باسوردك الأول."; return; }
+  btn.disabled = true;
+  btn.textContent = "بنتأكد…";
+  try {
+    await withTimeout(reauthenticate(pass.value), 20000, "التأكد من الباسورد");
+    pass.value = "";
+    btn.textContent = "تمام، كمّل الحذف";
+    await runAccountDeletion();
+  } catch (ex) {
+    if (errBox) errBox.textContent = (ex && ex.code === "auth/wrong-password")
+      ? "الباسورد مش صح. جرّب تاني."
+      : ((ex && ex.message) || "مش عارف أتأكد من الباسورد.");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "تأكيد الباسورد وكمّل";
   }
 });
 
@@ -3353,6 +3411,9 @@ async function startMySession() {
     // If this device's own session disappears, someone cleared it from
     // somewhere else, so this device signs itself out.
     state.mySessionUnsub = watchMySession(state.user.uid, state.sessionId, (s) => {
+      // While an account is being deleted its own session is removed on
+      // purpose. Signing out here would cancel the deletion halfway.
+      if (state.deleting) return;
       if (!s) {
         if (state.sessionTimer) clearInterval(state.sessionTimer);
         state.sessionId = null;

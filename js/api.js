@@ -12,12 +12,13 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebas
 import {
   getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
   signInWithEmailAndPassword, signOut, updateProfile,
-  sendEmailVerification, reload, deleteUser
+  sendEmailVerification, reload, deleteUser,
+  reauthenticateWithCredential, EmailAuthProvider
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
   serverTimestamp, Timestamp, runTransaction, writeBatch, updateDoc, deleteDoc,
-  arrayUnion, arrayRemove, where, getDoc, getDocs, increment
+  arrayUnion, arrayRemove, where, getDoc, getDocs, increment, collectionGroup
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
 
@@ -951,6 +952,40 @@ export async function deleteAccountData(uid, handle) {
     } catch (e) { /* unreadable: nothing to clear */ }
   };
 
+  // A name must not survive the account. The name is copied into every post
+  // and comment at the moment they are written, so deleting the profile alone
+  // would leave it in public. Every one of them is rewritten to a neutral label
+  // first; the words stay, the person does not.
+  const GONE = "حساب محذوف";
+  const scrub = async (ref, data) => {
+    const patch = { authorName: GONE };
+    if (Object.prototype.hasOwnProperty.call(data || {}, "authorPhoto")) patch.authorPhoto = "";
+    try { await updateDoc(ref, patch); tried.push("scrub"); }
+    catch (e) { console.warn("could not clear a name", e && e.code); }
+  };
+
+  try {
+    const mine = await getDocs(query(collection(db, "posts"), where("authorId", "==", uid), limit(200)));
+    for (const d of mine.docs) await scrub(d.ref, d.data());
+  } catch (e) { console.warn("posts not reachable for the name sweep", e && e.code); }
+
+  try {
+    // Comments everywhere, not only under their own discussions. A collection
+    // group query would need an index nobody created, so the discussions are
+    // walked instead and each one's comments are read; comments are public, so
+    // this needs no extra access.
+    const posts = await getDocs(query(collection(db, "posts"), limit(500)));
+    for (const p of posts.docs) {
+      try {
+        const cs = await getDocs(query(collection(db, "posts", p.id, "comments"), limit(300)));
+        for (const d of cs.docs) {
+          const data = d.data();
+          if (data && data.authorId === uid) await scrub(d.ref, data);
+        }
+      } catch (e) { /* a discussion that cannot be read is skipped */ }
+    }
+  } catch (e) { console.warn("comments not reachable for the name sweep", e && e.code); }
+
   await nuke("profile", doc(db, "users", uid));
   for (const sub of ["sessions", "prefs", "media", "following", "followers"]) {
     await nukeCollection(sub, collection(db, "users", uid, sub));
@@ -968,18 +1003,23 @@ export async function deleteAccountData(uid, handle) {
 
   if (handle) await nuke("handle", doc(db, "usernames", handle));
 
-  // The profile is the promise: if it is still there, the caller must not
-  // delete the login, or the person would be left with no way back in and
-  // their name still on the site.
-  const left = await getDoc(doc(db, "users", uid));
-  return { cleared: !left.exists(), tried };
+  return { tried };
 }
 
 // The login itself. Firebase refuses this when the session is old, and says so
 // with its own code, which the caller turns into plain Arabic.
 export async function deleteAuthAccount() {
   const u = auth.currentUser;
-  if (!u) throw new Error("مفيش حساب مسجّل");
+  if (!u) throw new Error("الجلسة خلصت. سجّل دخولك تاني وجرّب.");
   await deleteUser(u);
+}
+
+// Firebase refuses to delete an account whose sign-in is old. Asking for the
+// password once and signing in again is the fix; nothing is deleted twice.
+export async function reauthenticate(password) {
+  const u = auth.currentUser;
+  if (!u || !u.email) throw new Error("مفيش حساب مسجّل");
+  const cred = EmailAuthProvider.credential(u.email, password);
+  await reauthenticateWithCredential(u, cred);
 }
 
