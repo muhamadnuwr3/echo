@@ -1157,7 +1157,11 @@ function renderFeed() {
     const who = el("div", "author-row");
     who.append(avatarFor(d.authorId, d.authorName));
     const nm = el("span", "author-name", d.authorName || "مستخدم");
-    if (d.authorId && !state.users[d.authorId]) nm.append(el("span", "gone-tag", " · حساب محذوف"));
+    // The neutral label is already the name once an account is gone; saying it
+    // twice reads like a stutter.
+    if (d.authorId && !state.users[d.authorId] && (d.authorName || "") !== "حساب محذوف") {
+      nm.append(el("span", "gone-tag", " · حساب محذوف"));
+    }
     who.append(nm);
     card.append(who);
     if (d.communityId) {
@@ -1610,7 +1614,9 @@ function renderComments() {
     const main = el("div", "c-main");
     const top = el("div", "comment-top");
     const ca = el("span", "comment-author", c.authorName || "مستخدم");
-    if (c.authorId && !state.users[c.authorId]) ca.append(el("span", "gone-tag", " · حساب محذوف"));
+    if (c.authorId && !state.users[c.authorId] && (c.authorName || "") !== "حساب محذوف") {
+      ca.append(el("span", "gone-tag", " · حساب محذوف"));
+    }
     top.append(ca);
     top.append(el("span", "comment-time", timeAgo(c.createdAt)));
     main.append(top);
