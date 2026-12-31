@@ -97,6 +97,14 @@ export function watchPost(postId, cb) {
   );
 }
 
+// One read of a discussion's comments, for the search index. Used once per
+// session per discussion, never per keystroke: the index is what search reads.
+export async function fetchCommentsOnce(postId) {
+  const q = query(collection(db, "posts", postId, "comments"), orderBy("createdAt", "asc"), limit(500));
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
 export function watchComments(postId, cb) {
   const q = query(
     collection(db, "posts", postId, "comments"),

@@ -1,6 +1,7 @@
 import {
   watchAuth, signUp, signIn, signOutUser, setAuthName, ensureUserDoc,
   watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
+  fetchCommentsOnce,
   watchSummary, lockSummary, saveSummary, releaseLock,
   watchUser, watchUsers, updateProfileFields, claimUsername, releaseUsername,
   watchFollowing, watchFollowers, setFollow, watchUserPosts,
@@ -39,7 +40,8 @@ const state = {
   profileUid: null, profileUser: null, profilePosts: [],
   profilePhoto: null, profileCover: null, followers: 0, following: 0,
   editPhoto: null, editCover: null, punsubs: [],
-  notifications: [], unread: 0, notifUnsub: null, postLoaded: false
+  notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
+  searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed"
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -83,9 +85,180 @@ function avatarFor(authorId, authorName, cls) {
   return a;
 }
 
+
+/* -------------------------------- search -------------------------------- */
+//
+// Arabic is written more than one way. The same word can carry a different
+// alef, a hamza, a ta marbuta or an alef maqsura, and most people type it with
+// no diacritics at all. So both sides of every comparison are folded to one
+// shape first, and only then compared. That is the whole trick: «مصطفى» and
+// «مصطفي» become the same string, and so do «بحث» and «البحث».
+//
+// What it costs: nothing per keystroke. Discussions and people are already in
+// memory from the live listeners the app keeps open. Comments are read once per
+// discussion per session, on the first search, and then searched in memory.
+
+function normAr(s) {
+  return String(s || "")
+    .replace(/[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u08D3-\u08E1]/g, "") // diacritics
+    .replace(/\u0640/g, "")                                   // tatweel ـ
+    .replace(/[\u0622\u0623\u0625\u0671\u0672\u0673]/g, "\u0627") // آ أ إ ٱ -> ا
+    .replace(/\u0629/g, "\u0647")                             // ة -> ه
+    .replace(/[\u0649\u0626\u06CC\u06D2]/g, "\u064A")          // ى ئ -> ي
+    .replace(/\u0624/g, "\u0648")                             // ؤ -> و
+    .replace(/[\u0621\u0654\u0655]/g, "")                     // ء -> dropped
+    .replace(/\u06A9/g, "\u0643")                             // ک -> ك
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function searchTokens(q) {
+  return normAr(q).split(" ").filter((t) => t.length > 0);
+}
+
+// «ال» and «لل» are the article. Typing «بحث» must find «البحث», and typing
+// «البحث» must find «بحث», so both forms of each token are tried.
+function tokenForms(t) {
+  const out = [t];
+  if (t.length > 3 && t.startsWith("ال")) out.push(t.slice(2));
+  if (t.length > 3 && t.startsWith("لل")) out.push(t.slice(2));
+  if (t.length > 4 && t.startsWith("بال")) out.push(t.slice(3));
+  if (t.length > 4 && t.startsWith("كال")) out.push(t.slice(3));
+  return out;
+}
+
+function matchesQuery(hay, tokens) {
+  if (!tokens.length) return false;
+  const h = normAr(hay);
+  return tokens.every((t) => tokenForms(t).some((f) => h.includes(f)));
+}
+
+function searchSnippet(text, len = 130) {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  return t.length > len ? t.slice(0, len).trim() + "…" : t;
+}
+
+// One read per discussion per session, never per keystroke.
+async function ensureCommentIndex() {
+  const idx = state.searchIndex;
+  if (idx.done || idx.running) return;
+  idx.running = true;
+  for (const d of state.discussions.slice()) {
+    if (idx.comments[d.id]) continue;
+    try {
+      const cs = await fetchCommentsOnce(d.id);
+      idx.comments[d.id] = cs.map((c) => ({ id: c.id, text: c.body || "", authorName: c.authorName || "" }));
+    } catch {
+      idx.comments[d.id] = [];
+    }
+    if (state.screen === "search" && $("#search-input").value.trim()) renderSearch();
+  }
+  idx.done = true;
+  idx.running = false;
+  if (state.screen === "search") renderSearch();
+}
+
+function searchRow(onClick) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "search-row";
+  row.addEventListener("click", onClick);
+  return row;
+}
+
+function renderSearch() {
+  const box = $("#search-results");
+  const hint = $("#search-hint");
+  if (!box) return;
+  const q = $("#search-input").value.trim();
+  box.innerHTML = "";
+  if (!q) {
+    hint.hidden = false;
+    hint.textContent = "اكتب كلمة، وندوّرلك عليها في النقاشات والتعليقات والناس.";
+    return;
+  }
+  const tokens = searchTokens(q);
+  const posts = [];
+  state.discussions.forEach((d) => {
+    const inTitle = matchesQuery(d.title || "", tokens);
+    const inBody = matchesQuery(d.body || "", tokens);
+    let comment = null;
+    (state.searchIndex.comments[d.id] || []).some((c) => {
+      if (matchesQuery(c.text, tokens)) { comment = c; return true; }
+      return false;
+    });
+    if (inTitle || inBody || comment) {
+      posts.push({ d, fromComment: !inTitle && !inBody && !!comment, comment });
+    }
+  });
+  const people = Object.values(state.users)
+    .filter((u) => u && (matchesQuery(u.displayName || "", tokens) || matchesQuery(u.username || "", tokens)))
+    .sort((a, b) => String(a.displayName || "").localeCompare(String(b.displayName || ""), "ar"));
+
+  if (!posts.length && !people.length) {
+    hint.hidden = true;
+    const empty = el("div", "search-empty");
+    empty.append(el("b", "", "مفيش نتيجة لـ «" + q + "»"));
+    empty.append(document.createTextNode(
+      state.searchIndex.done
+        ? "جرّب كلمة تانية، أو كلمة أقل. إحنا بندوّر في العنوان والنص والتعليقات وأسماء الناس."
+        : "لسه بندوّر في تعليقات النقاشات… جرّب تاني بعد لحظة."
+    ));
+    box.append(empty);
+    return;
+  }
+  hint.hidden = true;
+
+  if (posts.length) {
+    box.append(el("div", "search-group", "النقاشات · " + posts.length));
+    posts.forEach(({ d, fromComment, comment }) => {
+      const row = searchRow(() => openPost(d.id));
+      row.append(avatarFor(d.authorId, d.authorName, "sr-av"));
+      const main = el("div", "sr-main");
+      main.append(el("div", "sr-title", d.title || "(بدون عنوان)"));
+      const sub = fromComment ? comment.text : (d.body || "");
+      if (sub) main.append(el("div", "sr-sub", searchSnippet(sub)));
+      if (fromComment) main.append(el("span", "sr-tag", "ظهر في تعليق"));
+      main.append(el("div", "sr-sub", (d.authorName || "مستخدم") + " · " + (d.commentCount || 0) + " تعليق"));
+      row.append(main);
+      box.append(row);
+    });
+  }
+  if (people.length) {
+    box.append(el("div", "search-group", "الناس · " + people.length));
+    people.forEach((u) => {
+      const row = searchRow(() => openProfile(u.id));
+      row.append(avatarFor(u.id, u.displayName, "sr-av"));
+      const main = el("div", "sr-main");
+      main.append(el("div", "sr-title", u.displayName || "مستخدم"));
+      const bits = [];
+      if (u.username) bits.push("@" + u.username);
+      if (u.bio) bits.push(searchSnippet(u.bio, 60));
+      main.append(el("div", "sr-sub", bits.join(" · ") || "من غير يوزرنيم"));
+      row.append(main);
+      box.append(row);
+    });
+  }
+  if (!state.searchIndex.done) {
+    box.append(el("div", "search-hint", "بندوّر كمان في تعليقات النقاشات…"));
+  }
+}
+
+function openSearch(from) {
+  state.searchBack = from && from !== "search" ? from : "feed";
+  show("search");
+  const input = $("#search-input");
+  $("#search-clear").hidden = !input.value;
+  renderSearch();
+  setTimeout(() => input.focus(), 30);
+  ensureCommentIndex();
+}
+
 function show(screen) {
   state.screen = screen;
-  ["auth", "feed", "post", "profile", "notif"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+  ["auth", "feed", "post", "profile", "notif", "search"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -225,6 +398,22 @@ $("#fab-new").addEventListener("click", () => {
   $("#new-title").focus();
 });
 $("#new-cancel").addEventListener("click", () => { $("#new-modal").hidden = true; });
+$("#search-btn").addEventListener("click", () => openSearch(state.screen));
+$("#search-back").addEventListener("click", () => show(state.searchBack || "feed"));
+$("#search-input").addEventListener("input", () => {
+  $("#search-clear").hidden = !$("#search-input").value;
+  clearTimeout(state.searchTimer);
+  state.searchTimer = setTimeout(renderSearch, 180);
+});
+$("#search-clear").addEventListener("click", () => {
+  $("#search-input").value = "";
+  $("#search-clear").hidden = true;
+  renderSearch();
+  $("#search-input").focus();
+});
+$("#search-input").addEventListener("search", () => renderSearch());
+$("#search-input").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.target.value = ""; renderSearch(); } });
+
 $("#new-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const title = $("#new-title").value.trim();
