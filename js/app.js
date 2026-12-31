@@ -46,6 +46,15 @@ function imageEl(descriptor, cls) {
   return img;
 }
 
+// Loaded only when it is needed: a browser that never turns notifications on
+// never downloads the messaging SDK, and a missing push file costs the switch
+// rather than the app.
+let pushMod = null;
+function pushModule() {
+  if (!pushMod) pushMod = import("./push.js").catch(() => null);
+  return pushMod;
+}
+
 const el = (tag, cls, text) => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -62,7 +71,8 @@ const ICON = {
   people: '<path d="M17 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3.5"/><path d="M22 20v-2a4 4 0 0 0-3-3.9"/>',
   bookmark: '<path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
   bookmarkFilled: '<path fill="currentColor" d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
-  poll: '<path d="M6 20V10"/><path d="M12 20V4"/><path d="M18 20v-7"/>'
+  poll: '<path d="M6 20V10"/><path d="M12 20V4"/><path d="M18 20v-7"/>',
+  share: '<path d="M12 15V3"/><path d="M8 7l4-4 4 4"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/>'
 };
 
 const MIN_COMMENTS_FOR_SUMMARY = 3;
@@ -89,7 +99,7 @@ const state = {
   askAnswer: null, askBusy: false, askError: "", voice: null,
   bookmarks: new Set(), savedPosts: [], votes: [], voteUnsub: null,
   stories: [], rooms: [], roomId: null, room: null, roomMessages: [], roomUnsubs: [],
-  prefs: {}, savedBack: "feed",
+  prefs: {}, savedBack: "feed", daily: null, dailyAsked: false,
   sessionId: null, sessions: [], sessionTimer: null, mySessionUnsub: null, legalBack: "feed"
 };
 
@@ -1210,9 +1220,90 @@ function postLikeButton(post) {
   return b;
 }
 
+/* ------------------------- the daily question --------------------------- */
+// One question a day on the home feed, taken from data/daily-questions.json.
+// The queue lives in that file so a question can be added by editing one line,
+// with no code change and no deploy of anything but that file. The day is the
+// Cairo day, so everyone sees the same question at the same time.
+function cairoDay() {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit"
+    }).format(new Date());
+  } catch (e) {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function dailyFor(questions, day) {
+  if (!questions || !questions.length) return null;
+  // Days since the epoch, so the queue is walked in order and one question is
+  // never picked twice in a row while the list is longer than one.
+  const [y, m, d] = day.split("-").map(Number);
+  const days = Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+  const q = questions[((days % questions.length) + questions.length) % questions.length];
+  return q && q.text ? { key: `${day}:${q.id || "q"}`, text: String(q.text).trim() } : null;
+}
+
+async function loadDaily() {
+  state.dailyAsked = true;
+  try {
+    const res = await fetch("./data/daily-questions.json", { cache: "no-store" });
+    if (!res.ok) throw new Error("no queue");
+    const data = await res.json();
+    state.daily = dailyFor(data.questions, cairoDay());
+  } catch (ex) {
+    // No queue, or the file did not load: the feed shows no card at all rather
+    // than an empty box with nothing in it.
+    state.daily = null;
+  }
+  renderFeed();
+}
+
+// The discussion people opened for today's question, if anyone did. Read from
+// the discussions already on screen, so the card can never invent one.
+function dailyPost() {
+  if (!state.daily) return null;
+  return state.discussions.find((d) => d.dailyKey === state.daily.key && !d.hidden) || null;
+}
+
+function dailyCard() {
+  if (!state.daily) return null;
+  const post = dailyPost();
+  const card = el("div", "daily-card");
+  card.append(el("div", "daily-label", "سؤال النهارده"));
+  card.append(el("div", "daily-q", state.daily.text));
+
+  if (post) {
+    const n = post.commentCount || 0;
+    card.append(el("div", "daily-meta", n ? `${n} تعليق · افتح النقاش وشارك` : "النقاش مفتوح، ولسه محدش رد"));
+    const b = el("button", "btn", "افتح النقاش");
+    b.type = "button";
+    b.addEventListener("click", () => openPost(post.id));
+    card.append(b);
+    return card;
+  }
+
+  card.append(el("div", "daily-meta", "رد في سطر واحد، والناس هتشوف رأيك في النقاش."));
+  const b = el("button", "btn", state.signedOut ? "سجّل دخولك ترد" : "ابدأ النقاش");
+  b.type = "button";
+  b.addEventListener("click", () => {
+    if (state.signedOut) { show("auth"); return; }
+    // Someone may have started it a moment ago: look again before opening a
+    // second discussion for the same question.
+    const now = dailyPost();
+    if (now) { openPost(now.id); return; }
+    openComposer(null, { title: state.daily.text, dailyKey: state.daily.key });
+  });
+  card.append(b);
+  return card;
+}
+
 function renderFeed() {
   const list = $("#feed-list");
   list.innerHTML = "";
+  const daily = dailyCard();
+  if (daily) list.append(daily);
   $("#fab-new").hidden = state.signedOut || Boolean(state.suspended);
   renderSuspension();
   if (state.signedOut) {
@@ -1271,6 +1362,7 @@ function renderFeed() {
     const meta = el("div", "post-meta");
     meta.append(postLikeButton(d));
     if (d.kind === "poll") meta.append(el("span", "comm-chip", "استطلاع"));
+    if (d.dailyKey) meta.append(el("span", "comm-chip", "سؤال النهارده"));
     if (!state.signedOut) meta.append(bookmarkButton(d));
     meta.append(el("span", null, "·"));
     meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
@@ -1282,14 +1374,21 @@ function renderFeed() {
   });
 }
 
-function openComposer(communityId) {
+function openComposer(communityId, prefill = null) {
   $("#new-form").reset();
   state.pollMode = false;
   state.voice = null;
+  state.dailyKey = null;
   voiceStatus("", false);
   $("#poll-fields").hidden = true;
   $("#poll-toggle").setAttribute("aria-pressed", "false");
   state.postCommunity = communityId || null;
+  if (prefill && prefill.title) {
+    // The daily question arrives with its text in the title field and its day
+    // attached, so the feed can find the discussion again tomorrow morning.
+    $("#new-title").value = prefill.title;
+    state.dailyKey = prefill.dailyKey || null;
+  }
   $("#new-modal").hidden = false;
   $("#new-title").focus();
 }
@@ -1335,10 +1434,12 @@ on("#new-form", "submit", async (e) => {
       title, body, communityId: state.postCommunity,
       kind: state.pollMode ? "poll" : "discussion", poll,
       video: videoId ? { id: videoId, url: videoRaw } : null,
-      voice: state.voice || null
+      voice: state.voice || null,
+      dailyKey: state.dailyKey || null
     });
     $("#new-modal").hidden = true;
     openPost(id);
+    maybeAskPush();
   } catch (ex) {
     toast(ex?.message || "مش عارف أنشر النقاش");
   } finally {
@@ -1606,6 +1707,14 @@ function renderSummary() {
   const active = s[state.tab] || s.fusha || {};
   if (active.overview) panel.append(el("p", "sum-overview", active.overview));
 
+  // Sharing the summary as a picture. It is built from what is on screen, so
+  // the picture and the page cannot say different things.
+  const shareBtn = el("button", "btn ghost wide sum-share");
+  shareBtn.type = "button";
+  shareBtn.innerHTML = SVG(ICON.share, 14) + "<span>شارك الملخص كصورة</span>";
+  shareBtn.addEventListener("click", () => shareSummaryImage(shareBtn));
+  panel.append(shareBtn);
+
   panel.append((() => {
     const h = el("div", "sum-hint");
     h.innerHTML = SVG(ICON.source, 11);
@@ -1689,6 +1798,65 @@ function renderSummary() {
   }));
   foot.append(rep);
   panel.append(foot);
+}
+
+// The picture is built from the summary already on the screen: the question as
+// the discussion has it, and the points in the order the panel shows them. It
+// is drawn only when the person asks, so opening a discussion stays light.
+let sharecardModule = null;
+function summaryShareData() {
+  const s = state.summary || {};
+  const pick = (list) => (list || []).map((x) => ({
+    text: x.text || x.gist || "",
+    people: x.people,
+    likes: x.likes
+  })).filter((x) => x.text);
+  // The strongest points, in the order the panel ranks them: what most people
+  // repeated first, then what they agreed on, then where they split. The card
+  // has room for four, so the list is merged and de-duplicated rather than
+  // taking whichever section happens to exist.
+  let points = pick(s.topOpinions);
+  for (const more of [pick(s.agreements), pick(s.disagreements)]) {
+    for (const p of more) {
+      if (!points.some((x) => x.text === p.text)) points.push(p);
+    }
+  }
+  if (!points.length && s.clusters?.length) {
+    points = s.clusters.map((c) => ({ text: c.gist || c.label || c.labelEg || "", people: c.people, likes: c.likes }));
+  }
+  if (!points.length) {
+    const active = s[state.tab] || s.fusha || {};
+    if (active.overview) points = [{ text: active.overview }];
+    else if (active.points?.length) points = pick(active.points);
+  }
+  return {
+    question: state.post?.title || "نقاش",
+    points: points.slice(0, 4),
+    comments: s.basedOnCount || state.comments.length,
+    people: s.basedOnPeople || participantCount()
+  };
+}
+
+async function shareSummaryImage(btn) {
+  if (!state.summary) { toast("مفيش ملخص تشاركه لسه."); return; }
+  const label = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = "بنجهز الصورة…";
+  try {
+    if (!sharecardModule) sharecardModule = await import("./sharecard.js");
+    const canvas = await sharecardModule.renderSummaryCard(summaryShareData());
+    const how = await sharecardModule.shareCard(canvas, {
+      fileName: "echo-summary.png",
+      text: state.post?.title || ""
+    });
+    if (how === "downloaded") toast("الصورة اتنزلت على جهازك.");
+  } catch (ex) {
+    console.error(ex);
+    toast("مقدرتش أجهز الصورة. جرّب تاني.");
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = label;
+  }
 }
 
 /* ----- comments ----- */
@@ -1857,6 +2025,7 @@ on("#comment-form", "submit", async (e) => {
     input.value = "";
     state.replyTo = null;
     $("#reply-chip").hidden = true;
+    maybeAskPush();
     scheduleRefresh(6000);
   } catch (ex) {
     toast(ex?.message || "التعليق مبعتش");
@@ -2452,6 +2621,18 @@ setTimeout(hideSplash, 700);
 // background does not replay what it missed when it comes back: the watchers
 // have already recorded those, so returning is silent.
 initSound();
+loadDaily();
+
+// The worker is registered on every load so a phone that already allowed
+// notifications keeps receiving them. Registering it does nothing else: it
+// caches nothing, so it cannot serve an old copy of the app.
+pushModule().then((p) => {
+  if (!p) return;
+  p.register();
+  const show = (m) => { if (m && m.body) toast(`${m.title} · ${m.body}`, 6000); };
+  p.onWorkerMessage(show);
+  p.onForeground(show);
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   state.notifBase = true;
@@ -2459,6 +2640,13 @@ document.addEventListener("visibilitychange", () => {
     state.lastUnreadMsgs = state.dms.reduce((n, c) => n + ((c.unread && c.unread[state.user?.uid]) || 0), 0);
   }
 });
+
+// A notification carries the thing it is about: ?post=<id> opens that
+// discussion, ?dm=<uid> opens that conversation. Without this a push can only
+// open the home feed, which is most of the way to useless.
+const deep = new URLSearchParams(location.search);
+const deepPost = deep.get("post");
+const deepDm = deep.get("dm");
 
 watchAuth((user) => {
   state.user = user;
@@ -2471,6 +2659,12 @@ watchAuth((user) => {
   stopWatching();
   if (!user) $("#auth-form").reset();
   show("feed");
+  // Once per page load, and only when the app is not already showing it.
+  if (!state.deepDone) {
+    state.deepDone = true;
+    if (deepPost) openPost(deepPost);
+    else if (deepDm && user) openChat(deepDm);
+  }
   state.unsubs.push(watchDiscussions((rows, err) => {
     if (err) { console.error(err); return; }
     state.discussions = rows;
@@ -2497,6 +2691,12 @@ watchAuth((user) => {
       state.prefs = p || {};
       applyPrefs();
       if (state.screen === "settings") renderSettings();
+      // A phone that already said yes keeps its token fresh without being
+      // asked anything: tokens can rotate, and a stale one is a silent loss.
+      if (state.prefs.push && !state.pushRefreshed) {
+        state.pushRefreshed = true;
+        pushModule().then((m) => m && m.enable({ quiet: true }));
+      }
     }));
   } else {
     state.bookmarks = new Set();
@@ -2738,6 +2938,103 @@ function renderExplore() {
   });
 }
 
+/* ======================= push notifications ============================== */
+// One pref write for everything push, kept in the same document as the rest of
+// the person's settings.
+async function savePushPrefs(patch) {
+  if (!state.user) return;
+  state.prefs = { ...state.prefs, ...patch };
+  try { await savePrefs(state.user.uid, patch); } catch (ex) { console.error(ex); }
+}
+
+// The ask appears once, after the person has done something worth being told
+// about, and never on a first page load.
+async function maybeAskPush() {
+  if (!state.user || state.signedOut) return;
+  if (state.prefs.push || state.prefs.pushPrompted) return;
+  const p = await pushModule();
+  if (!p) return;
+  const st = p.status();
+  if (!st.supported || !st.configured || st.permission !== "default") return;
+  const box = $("#push-prompt");
+  if (box) box.hidden = false;
+}
+
+function hidePushPrompt() {
+  const box = $("#push-prompt");
+  if (box) box.hidden = true;
+}
+
+async function turnPushOn() {
+  const p = await pushModule();
+  if (!p) { toast("التنبيهات مش متاحة في النسخة دي."); return false; }
+  const res = await p.enable();
+  if (res.ok) {
+    await savePushPrefs({ push: true, pushPrompted: true });
+    toast("تمام. هتوصلك تنبيهات على الجهاز ده.");
+    return true;
+  }
+  if (res.error === "denied") {
+    await savePushPrefs({ pushPrompted: true });
+    toast("المتصفح رفض التنبيهات. تقدر تسمح بيها من إعدادات الموقع في المتصفح.");
+  } else if (res.error === "not-configured") {
+    toast("التنبيهات لسه مش متظبطة على السيرفر.");
+  } else {
+    toast("مقدرتش أشغّل التنبيهات على الجهاز ده. جرّب تاني.");
+  }
+  return false;
+}
+
+async function turnPushOff() {
+  const p = await pushModule();
+  if (p) await p.disable();
+  await savePushPrefs({ push: false });
+  toast("التنبيهات اتقفلت على الجهاز ده.");
+}
+
+on("#pp-yes", "click", async () => {
+  hidePushPrompt();
+  const btn = $("#pp-yes");
+  if (btn) { btn.disabled = true; btn.textContent = "لحظة…"; }
+  await turnPushOn();
+  if (btn) { btn.disabled = false; btn.textContent = "شغّل التنبيهات"; }
+});
+on("#pp-no", "click", async () => {
+  hidePushPrompt();
+  await savePushPrefs({ pushPrompted: true });
+});
+
+// The row in Settings. It only exists when push can actually work: no key
+// configured means no row, rather than a switch that fails when tapped.
+function fillPushRow(rowEl, p) {
+  const st = p.status();
+  if (!st.configured) { rowEl.remove(); return; }
+  rowEl.innerHTML = "";
+  const left = el("div", null);
+  left.append(el("div", "lbl", "تنبيهات الموبايل"));
+  rowEl.append(left);
+
+  if (!st.supported) {
+    left.append(el("div", "hint", "المتصفح ده مش بيدعم تنبيهات الموبايل."));
+    return;
+  }
+  if (st.permission === "denied") {
+    left.append(el("div", "hint", "التنبيهات مرفوضة من إعدادات المتصفح. اسمح بيها من إعدادات الموقع في المتصفح، وبعدين ارجع هنا."));
+    return;
+  }
+  left.append(el("div", "hint", "لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول. لكل جهاز على حدة."));
+  const on = Boolean(state.prefs.push) && st.permission === "granted";
+  const b = el("button", "btn ghost", on ? "اقفلها على الجهاز ده" : "شغّلها");
+  b.type = "button";
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    if (on) await turnPushOff(); else await turnPushOn();
+    b.disabled = false;
+    if (state.screen === "settings") renderSettings();
+  });
+  rowEl.append(b);
+}
+
 /* ======================= stage E: settings =============================== */
 function applyPrefs() {
   const p = state.prefs || {};
@@ -2821,6 +3118,13 @@ function renderSettings() {
   ssel.value = p.sound === false ? "0" : "1";
   ssel.addEventListener("change", () => save({ sound: ssel.value === "1" }));
   row("صوت التنبيه", "نغمة قصيرة لما يوصل تنبيه والموقع مفتوح.", ssel);
+
+  const pushRowEl = el("div", "set-row");
+  box.append(pushRowEl);
+  pushModule().then((p) => {
+    if (!p) { pushRowEl.remove(); return; }
+    fillPushRow(pushRowEl, p);
+  });
 
   const nameRow = el("div", "set-row");
   const nl = el("div", null);
