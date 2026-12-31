@@ -16,6 +16,7 @@ const el = (tag, cls, text) => {
 const state = {
   user: null,
   screen: "auth",
+  signedOut: false,
   discussions: [],
   postId: null,
   post: null,
@@ -45,8 +46,10 @@ function show(screen) {
   ["auth", "feed", "post"].forEach((s) => {
     $(`#screen-${s}`).hidden = s !== screen;
   });
-  $("#topbar-user").hidden = !state.user;
-  $("#topbar-user").textContent = state.user ? (state.user.displayName || state.user.email) : "";
+  $("#topbar-user").hidden = false;
+  $("#topbar-user").textContent = state.user
+    ? (state.user.displayName || state.user.email)
+    : "دخول";
 }
 
 function stopWatching() {
@@ -102,6 +105,7 @@ $("#auth-toggle").addEventListener("click", () => {
 });
 
 $("#topbar-user").addEventListener("click", async () => {
+  if (!state.user) { show("auth"); return; }
   stopWatching();
   await signOutUser();
 });
@@ -110,6 +114,17 @@ $("#topbar-user").addEventListener("click", async () => {
 function renderFeed() {
   const list = $("#feed-list");
   list.innerHTML = "";
+  $("#fab-new").hidden = state.signedOut;
+  if (state.signedOut) {
+    const banner = el("div", "card visitor");
+    banner.append(el("div", "post-title", "بتقرا كزائر"));
+    banner.append(el("div", "post-preview", "تقدر تفتح أي نقاش وتشوف الملخص. عشان تعلّق أو تفتح نقاش، سجّل دخولك."));
+    const b = el("button", "btn", "دخول أو حساب جديد");
+    b.type = "button";
+    b.addEventListener("click", () => show("auth"));
+    banner.append(b);
+    list.append(banner);
+  }
   if (!state.discussions.length) {
     list.append(el("div", "empty", "لسه مفيش نقاش. ابدأ أول واحد من الزرار اللي تحت."));
     return;
@@ -174,6 +189,8 @@ function openPost(postId) {
   $("#summary-panel").innerHTML = "";
   $("#comments-list").innerHTML = "";
 
+  const composer = $(".composer");
+  if (composer) composer.hidden = state.signedOut;
   state.unsubs.push(watchPost(postId, (p) => {
     state.post = p;
     if (!p) return;
@@ -416,7 +433,7 @@ function scheduleRefresh(delay = 1500) {
 
 async function maybeRefresh() {
   if (!state.postId || state.generating) return;
-  if (!aiEnabled) return;
+  if (!aiEnabled || state.signedOut) return;
   const count = state.comments.length;
   if (count < 2) return;
   const s = state.summary;
@@ -474,13 +491,9 @@ async function runGeneration() {
 /* --------------------------------- boot --------------------------------- */
 watchAuth((user) => {
   state.user = user;
-  if (!user) {
-    stopWatching();
-    show("auth");
-    $("#auth-form").reset();
-    return;
-  }
+  state.signedOut = !user;
   stopWatching();
+  if (!user) $("#auth-form").reset();
   show("feed");
   state.unsubs.push(watchDiscussions((rows, err) => {
     if (err) { console.error(err); return; }
