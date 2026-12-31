@@ -321,7 +321,8 @@ function renderCommunities() {
   list.innerHTML = "";
   $("#comm-new").hidden = !state.user;
   if (!state.communities.length) {
-    list.append(el("div", "empty", "لسه مفيش مجتمعات. اعمل أول واحد."));
+    list.append(el("div", "empty", "مفيش مجتمعات لسه."));
+    list.append(el("div", "empty", "المجتمع بيجمع نقاشات في موضوع واحد، زي «تطوير الواجهات». اعمل واحد وابعت اللينك."));
     return;
   }
   state.communities.forEach((c) => {
@@ -1126,7 +1127,23 @@ function renderFeed() {
     list.append(banner);
   }
   if (!state.discussions.length) {
-    list.append(el("div", "empty", "لسه مفيش نقاش. ابدأ أول واحد."));
+    const box = el("div", "empty-first");
+    box.append(el("div", "ef-title", "لسه مفيش نقاش هنا."));
+    box.append(el("div", "ef-text",
+      "المكان ده بيتعمل نقاش واحد في المرة: حد يسأل سؤال، الناس ترد عليه، وإيكو يلخّص اللي اتقال ويوريك مين قال إيه."));
+    box.append(el("div", "ef-text", "ابدأ أول واحد، وابعت اللينك لحد يرد عليك."));
+    if (!state.signedOut) {
+      const cta = el("button", "btn ef-cta", "ابدأ أول نقاش");
+      cta.type = "button";
+      cta.addEventListener("click", () => openComposer(null));
+      box.append(cta);
+    } else {
+      const cta = el("button", "btn ef-cta", "سجّل دخولك وابدأ نقاش");
+      cta.type = "button";
+      cta.addEventListener("click", () => show("auth"));
+      box.append(cta);
+    }
+    list.append(box);
     return;
   }
   state.discussions.filter((d) => !d.hidden).forEach((d) => {
@@ -1991,7 +2008,7 @@ function renderProfile() {
 
   const list = $("#profile-posts");
   list.innerHTML = "";
-  if (!state.profilePosts.length) list.append(el("div", "profile-empty", "لسه مفيش نقاشات من الشخص ده."));
+  if (!state.profilePosts.length) list.append(el("div", "profile-empty", "مفيش نقاشات من الحساب ده لسه. أول نقاش بيكتبه هيظهر هنا."));
   state.profilePosts.forEach((d) => list.append(profilePostCard(d)));
 }
 
@@ -2340,7 +2357,8 @@ function renderSaved() {
   if (!state.user) { list.append(el("div", "empty", "سجّل دخولك عشان تحفظ نقاشات.")); return; }
   const rows = state.savedPosts.filter((p) => state.bookmarks.has(p.id));
   if (!rows.length) {
-    list.append(el("div", "empty", "لسه مفيش حاجة محفوظة. دوس علامة الحفظ في أي نقاش."));
+    list.append(el("div", "empty", "مفيش حاجة محفوظة لسه."));
+    list.append(el("div", "empty", "أي نقاش تحب ترجع له، دوس علامة الحفظ اللي جنبه، وهتلاقيه هنا ومحدش غيرك بيشوفه."));
     return;
   }
   rows.forEach((d) => {
@@ -2379,7 +2397,10 @@ function renderExplore() {
 
   head("الأكتر نقاشاً");
   const most = [...posts].sort((a, b) => (b.commentCount || 0) - (a.commentCount || 0)).slice(0, 5);
-  if (!most.length) box.append(el("div", "empty", "لسه مفيش نقاشات."));
+  if (!most.length) {
+    box.append(el("div", "empty", "مفيش حاجة نستكشفها لسه."));
+    box.append(el("div", "empty", "أول ما يبقى فيه نقاشات، هتلاقي هنا الأكتر كلام، والمواضيع اللي بتتكرر، والمجتمعات اللي بتكبر."));
+  }
   most.forEach((d) => {
     const row = el("button", "explore-row");
     row.type = "button";
@@ -2742,7 +2763,11 @@ function renderRooms() {
   const list = $("#rooms-list");
   if (!list) return;
   list.innerHTML = "";
-  if (!state.rooms.length) { list.append(el("div", "empty", "لسه مفيش غرف. افتح أول واحدة.")); return; }
+  if (!state.rooms.length) {
+    list.append(el("div", "empty", "مفيش غرف مفتوحة دلوقتي. الغرفة نقاش بيكتب فيه الناس في نفس اللحظة، نص بس."));
+    list.append(el("div", "empty", "افتح غرفة وابعت اللينك، وأي حد يفتحه يكتب معاك."));
+    return;
+  }
   state.rooms.forEach((r) => {
     const card = el("div", "post-card");
     card.setAttribute("role", "button");
