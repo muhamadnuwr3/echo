@@ -80,6 +80,7 @@ async function callEndpoint(prompt, mode) {
     throw new Error(data.error);
   }
   if (mode === "ask") return data.answer || null;
+  if (mode === "translate") return data.translation || null;
   if (!data.summary) throw new Error("الخدمة رجعت رد فاضي");
   return data.summary;
 }
@@ -265,3 +266,17 @@ function normalizeAsk(parsed, comments) {
   return { found: true, text, commentIds: ids };
 }
 
+
+// On demand only: nothing is translated unless someone presses the button, and
+// the text that comes back is labelled as a translation wherever it is shown.
+export async function translateText({ text, target }) {
+  const clean = String(text || "").trim();
+  if (!clean) return "";
+  const wanted = target === "en" ? "English" : "Arabic";
+  const prompt = `Translate the following text into ${wanted}. Keep the meaning and the tone. ` +
+    `Return only the translation, with no explanation and no quotes.\n\n${clean}`;
+  const out = await callEndpoint(prompt, "translate");
+  const text2 = String(out || "").trim();
+  if (!text2) throw new Error("مفيش ترجمة رجعت. جرّب تاني.");
+  return text2;
+}
