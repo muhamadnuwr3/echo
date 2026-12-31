@@ -939,7 +939,11 @@ export async function refreshVerification() {
 */
 export async function deleteAccountData(uid, handle) {
   const tried = [];
-  const nuke = async (label, ref) => { tried.push(label); try { await deleteDoc(ref); } catch (e) { /* already gone */ } };
+  const nuke = async (label, ref) => {
+    tried.push(label);
+    try { await deleteDoc(ref); }
+    catch (e) { console.warn("delete failed", label, e && e.code); }
+  };
   const nukeCollection = async (label, coll) => {
     try {
       const snap = await getDocs(query(coll, limit(200)));
@@ -947,6 +951,7 @@ export async function deleteAccountData(uid, handle) {
     } catch (e) { /* unreadable: nothing to clear */ }
   };
 
+  await nuke("profile", doc(db, "users", uid));
   for (const sub of ["sessions", "prefs", "media", "following", "followers"]) {
     await nukeCollection(sub, collection(db, "users", uid, sub));
   }
@@ -962,8 +967,12 @@ export async function deleteAccountData(uid, handle) {
   } catch (e) { /* nothing readable */ }
 
   if (handle) await nuke("handle", doc(db, "usernames", handle));
-  await nuke("profile", doc(db, "users", uid));
-  return tried.length;
+
+  // The profile is the promise: if it is still there, the caller must not
+  // delete the login, or the person would be left with no way back in and
+  // their name still on the site.
+  const left = await getDoc(doc(db, "users", uid));
+  return { cleared: !left.exists(), tried };
 }
 
 // The login itself. Firebase refuses this when the session is old, and says so
