@@ -16,7 +16,7 @@ import {
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
   serverTimestamp, Timestamp, runTransaction, writeBatch, updateDoc,
-  arrayUnion, arrayRemove
+  arrayUnion, arrayRemove, where, getDoc
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
 
@@ -44,6 +44,10 @@ export async function signIn(email, password) {
 }
 
 export function signOutUser() { return signOut(auth); }
+
+export async function setAuthName(name) {
+  if (auth.currentUser) await updateProfile(auth.currentUser, { displayName: name });
+}
 
 /* ----------------------------- discussions ------------------------------ */
 export function watchDiscussions(cb) {
@@ -121,6 +125,93 @@ export async function toggleLike(postId, commentId, like) {
   if (!u) throw new Error("سجّل دخولك الأول");
   await updateDoc(doc(db, "posts", postId, "comments", commentId), {
     likedBy: like ? arrayUnion(u.uid) : arrayRemove(u.uid)
+  });
+}
+
+
+/* ------------------------- profiles and following ------------------------ */
+export function watchUser(uid, cb) {
+  return onSnapshot(doc(db, "users", uid), (s) => cb(s.exists() ? { id: s.id, ...s.data() } : null));
+}
+
+// Everyone's public card, kept small: it carries a 96px thumbnail, not the photo.
+export function watchUsers(cb) {
+  const q = query(collection(db, "users"), limit(300));
+  return onSnapshot(q, (snap) => {
+    const map = {};
+    snap.docs.forEach((d) => { map[d.id] = d.data(); });
+    cb(map);
+  });
+}
+
+export async function updateProfileFields(uid, fields) {
+  await setDoc(doc(db, "users", uid), { ...fields, updatedAt: serverTimestamp() }, { merge: true });
+}
+
+// A username is claimed by creating a document whose id IS the handle. Firestore
+// makes that create atomic, so two people racing for the same handle cannot both
+// win: the second transaction sees the document and is refused.
+export async function claimUsername(handle) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const ref = doc(db, "usernames", handle);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists()) {
+      const err = new Error("taken");
+      err.code = "username-taken";
+      throw err;
+    }
+    tx.set(ref, { uid: u.uid, createdAt: serverTimestamp() });
+  });
+  await updateProfileFields(u.uid, { username: handle });
+}
+
+export function watchMedia(uid, kind, cb) {
+  return onSnapshot(doc(db, "users", uid, "media", kind), (s) =>
+    cb(s.exists() ? s.data().data || null : null)
+  );
+}
+
+export async function saveMedia(uid, kind, dataUrl) {
+  await setDoc(doc(db, "users", uid, "media", kind), { data: dataUrl, updatedAt: serverTimestamp() });
+}
+
+export function watchFollowing(uid, cb) {
+  return onSnapshot(collection(db, "users", uid, "following"), (snap) =>
+    cb(snap.docs.map((d) => d.id))
+  );
+}
+
+export function watchFollowers(uid, cb) {
+  return onSnapshot(collection(db, "users", uid, "followers"), (snap) =>
+    cb(snap.docs.map((d) => d.id))
+  );
+}
+
+export async function setFollow(targetId, on) {
+  const me = auth.currentUser;
+  if (!me) throw new Error("سجّل دخولك الأول");
+  if (me.uid === targetId) throw new Error("مش ممكن تتابع نفسك");
+  const batch = writeBatch(db);
+  const mine = doc(db, "users", me.uid, "following", targetId);
+  const theirs = doc(db, "users", targetId, "followers", me.uid);
+  if (on) {
+    batch.set(mine, { createdAt: serverTimestamp() });
+    batch.set(theirs, { createdAt: serverTimestamp() });
+  } else {
+    batch.delete(mine);
+    batch.delete(theirs);
+  }
+  await batch.commit();
+}
+
+export function watchUserPosts(uid, cb) {
+  const q = query(collection(db, "posts"), where("authorId", "==", uid), limit(50));
+  return onSnapshot(q, (snap) => {
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    rows.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+    cb(rows);
   });
 }
 

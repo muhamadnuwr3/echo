@@ -1,7 +1,9 @@
 import {
-  watchAuth, signUp, signIn, signOutUser,
+  watchAuth, signUp, signIn, signOutUser, setAuthName,
   watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
-  watchSummary, lockSummary, saveSummary, releaseLock
+  watchSummary, lockSummary, saveSummary, releaseLock,
+  watchUser, watchUsers, updateProfileFields, claimUsername, watchMedia, saveMedia,
+  watchFollowing, watchFollowers, setFollow, watchUserPosts
 } from "./api.js";
 import { generateSummary, aiEnabled } from "./ai.js";
 
@@ -29,7 +31,11 @@ const state = {
   user: null, signedOut: false, screen: "feed", discussions: [],
   postId: null, post: null, comments: [], summary: null,
   generating: false, tab: "fusha", replyTo: null,
-  highlight: new Set(), pendingLikes: new Set(), unsubs: []
+  highlight: new Set(), pendingLikes: new Set(), unsubs: [],
+  users: {}, myFollowing: new Set(),
+  profileUid: null, profileUser: null, profilePosts: [],
+  profilePhoto: null, profileCover: null, followers: 0, following: 0,
+  editPhoto: null, editCover: null, punsubs: []
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -47,20 +53,33 @@ const timeAgo = (ts) => {
 // No photos yet: initials on a colour derived from the user id, so the same
 // person always gets the same colour on every device.
 const AV_COLORS = ["#0f766e", "#7a5af8", "#b54708", "#175cd3", "#c01048", "#067647", "#93370d", "#5925dc"];
-function avatarFor(authorId, authorName) {
-  const name = (authorName || "مستخدم").trim();
+function avatarFor(authorId, authorName, cls) {
+  const known = state.users[authorId] || {};
+  const name = (authorName || known.displayName || "مستخدم").trim();
   const parts = name.split(/\s+/).filter(Boolean);
   const initials = parts[0]?.[0] || "؟";
   let h = 0;
   for (const ch of (authorId || name)) h = (h * 31 + ch.charCodeAt(0)) % 9973;
-  const a = el("div", "av", initials);
-  a.style.background = AV_COLORS[h % AV_COLORS.length];
+  const a = el("div", cls || "av", initials);
+  const thumb = known.avatarThumb;
+  if (thumb) {
+    a.textContent = "";
+    a.style.backgroundImage = `url("${thumb}")`;
+    a.style.backgroundSize = "cover";
+    a.style.backgroundPosition = "center";
+  } else {
+    a.style.background = AV_COLORS[h % AV_COLORS.length];
+  }
+  if (authorId) {
+    a.style.cursor = "pointer";
+    a.addEventListener("click", (e) => { e.stopPropagation(); openProfile(authorId); });
+  }
   return a;
 }
 
 function show(screen) {
   state.screen = screen;
-  ["auth", "feed", "post"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+  ["auth", "feed", "post", "profile"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -119,10 +138,9 @@ $("#auth-toggle").addEventListener("click", () => {
   $("#auth-error").textContent = "";
 });
 
-$("#topbar-user").addEventListener("click", async () => {
+$("#topbar-user").addEventListener("click", () => {
   if (!state.user) { show("auth"); return; }
-  stopWatching();
-  await signOutUser();
+  openProfile(state.user.uid);
 });
 
 /* --------------------------------- feed --------------------------------- */
@@ -145,8 +163,14 @@ function renderFeed() {
     return;
   }
   state.discussions.forEach((d) => {
-    const card = el("button", "post-card");
-    card.type = "button";
+    const card = el("div", "post-card");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    const who = el("div", "author-row");
+    who.append(avatarFor(d.authorId, d.authorName));
+    const nm = el("span", "author-name", d.authorName || "مستخدم");
+    who.append(nm);
+    card.append(who);
     card.append(el("div", "post-title", d.title));
     if (d.body) card.append(el("div", "post-preview", d.body));
     const meta = el("div", "post-meta");
@@ -586,6 +610,243 @@ async function runGeneration() {
   }
 }
 
+
+/* -------------------------------- images -------------------------------- */
+function loadImg(src) {
+  return new Promise((res, rej) => {
+    const i = new Image();
+    i.onload = () => res(i);
+    i.onerror = rej;
+    i.src = src;
+  });
+}
+
+// Draw cover-fit onto a canvas, then step the JPEG quality down until it fits the
+// byte budget. Firestore caps a document at 1MB and there is no paid storage, so
+// these numbers are the whole budget.
+async function drawToDataUrl(img, w, h, targetBytes) {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  const ctx = c.getContext("2d");
+  const scale = Math.max(w / img.width, h / img.height);
+  const dw = img.width * scale, dh = img.height * scale;
+  ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  let q = 0.82;
+  let data = c.toDataURL("image/jpeg", q);
+  while (data.length * 0.75 > targetBytes && q > 0.32) {
+    q -= 0.08;
+    data = c.toDataURL("image/jpeg", q);
+  }
+  return { data, bytes: Math.round(data.length * 0.75), quality: q };
+}
+
+async function shrinkFile(file, w, h, target) {
+  return drawToDataUrl(await loadImg(URL.createObjectURL(file)), w, h, target);
+}
+
+async function shrinkDataUrl(src, w, h, target) {
+  return (await drawToDataUrl(await loadImg(src), w, h, target)).data;
+}
+
+/* -------------------------------- profile -------------------------------- */
+function stopProfileWatch() {
+  state.punsubs.forEach((u) => { try { u(); } catch {} });
+  state.punsubs = [];
+}
+
+function openProfile(uid) {
+  if (!uid) return;
+  stopProfileWatch();
+  state.profileUid = uid;
+  state.profileUser = null; state.profilePosts = [];
+  state.profilePhoto = null; state.profileCover = null;
+  state.followers = 0; state.following = 0;
+  show("profile");
+  renderProfile();
+  state.punsubs.push(watchUser(uid, (u) => { state.profileUser = u; renderProfile(); }));
+  state.punsubs.push(watchMedia(uid, "photo", (d) => { state.profilePhoto = d; renderProfile(); }));
+  state.punsubs.push(watchMedia(uid, "cover", (d) => { state.profileCover = d; renderProfile(); }));
+  state.punsubs.push(watchUserPosts(uid, (rows) => { state.profilePosts = rows; renderProfile(); }));
+  state.punsubs.push(watchFollowers(uid, (ids) => { state.followers = ids.length; renderProfile(); }));
+  state.punsubs.push(watchFollowing(uid, (ids) => { state.following = ids.length; renderProfile(); }));
+  if (state.user && state.user.uid !== uid) {
+    state.punsubs.push(watchFollowing(state.user.uid, (ids) => {
+      state.myFollowing = new Set(ids); renderProfile();
+    }));
+  }
+}
+
+function profilePostCard(d) {
+  const card = el("div", "post-card");
+  card.setAttribute("role", "button");
+  card.tabIndex = 0;
+  card.append(el("div", "post-title", d.title));
+  if (d.body) card.append(el("div", "post-preview", d.body));
+  const meta = el("div", "post-meta");
+  meta.append(el("span", null, `${d.commentCount || 0} تعليق`));
+  meta.append(el("span", null, "·"));
+  meta.append(el("span", null, timeAgo(d.createdAt || d.lastActivityAt)));
+  card.append(meta);
+  card.addEventListener("click", () => openPost(d.id));
+  return card;
+}
+
+function renderProfile() {
+  const u = state.profileUser || {};
+  const isMe = Boolean(state.user && state.user.uid === state.profileUid);
+  $("#profile-name").textContent = u.displayName || "…";
+  $("#profile-handle").textContent = u.username ? "@" + u.username : "";
+  $("#profile-bio").textContent = u.bio || "";
+
+  const av = $("#profile-avatar");
+  const pic = state.profilePhoto || u.avatarThumb;
+  if (pic) { av.textContent = ""; av.style.backgroundImage = `url("${pic}")`; }
+  else {
+    av.textContent = (u.displayName || "؟").trim()[0] || "؟";
+    av.style.backgroundImage = "none";
+  }
+  const cov = $("#profile-cover");
+  cov.style.backgroundImage = state.profileCover ? `url("${state.profileCover}")` : "";
+
+  const stats = $("#profile-stats");
+  stats.innerHTML = "";
+  const mk = (n, label) => { const s = el("div", "stat"); s.append(el("b", null, String(n)), el("span", null, label)); return s; };
+  stats.append(mk(state.profilePosts.length, "نقاش"), mk(state.followers, "متابع"), mk(state.following, "يتابع"));
+
+  const action = $("#profile-action");
+  action.hidden = false;
+  if (!state.user) {
+    action.textContent = "سجّل دخولك عشان تتابع";
+    action.className = "btn";
+    action.onclick = () => show("auth");
+  } else if (isMe) {
+    action.textContent = "تعديل الحساب";
+    action.className = "btn ghost";
+    action.onclick = openEdit;
+  } else {
+    const following = state.myFollowing.has(state.profileUid);
+    action.textContent = following ? "إلغاء المتابعة" : "متابعة";
+    action.className = following ? "btn ghost" : "btn";
+    action.onclick = async () => {
+      action.disabled = true;
+      try { await setFollow(state.profileUid, !following); }
+      catch (ex) { console.error(ex); alert(ex?.message || "مش عارف"); }
+      finally { action.disabled = false; }
+    };
+  }
+
+  if (isMe) {
+    const out = el("button", "link-btn", "تسجيل الخروج");
+    out.type = "button";
+    out.style.margin = "10px 4px 0";
+    out.addEventListener("click", async () => { stopProfileWatch(); stopWatching(); await signOutUser(); });
+    stats.append(out);
+  }
+
+  const list = $("#profile-posts");
+  list.innerHTML = "";
+  if (!state.profilePosts.length) list.append(el("div", "profile-empty", "لسه مفيش نقاشات من الشخص ده."));
+  state.profilePosts.forEach((d) => list.append(profilePostCard(d)));
+}
+
+$("#profile-back").addEventListener("click", () => { stopProfileWatch(); show("feed"); });
+
+/* --------------------------------- editing ------------------------------- */
+function openEdit() {
+  if (!state.user) { show("auth"); return; }
+  const u = state.users[state.user.uid] || {};
+  $("#edit-name").value = u.displayName || state.user.displayName || "";
+  $("#edit-username").value = u.username || "";
+  $("#edit-bio").value = u.bio || "";
+  state.editPhoto = null; state.editCover = null;
+  const st = $("#edit-img-status");
+  st.textContent = ""; st.className = "img-status";
+  const av = $("#edit-avatar");
+  const pic = state.profilePhoto || u.avatarThumb;
+  if (pic) { av.textContent = ""; av.style.backgroundImage = `url("${pic}")`; }
+  else { av.textContent = (u.displayName || "؟")[0]; av.style.backgroundImage = "none"; }
+  $("#edit-error").textContent = "";
+  $("#edit-modal").hidden = false;
+}
+$("#edit-cancel").addEventListener("click", () => { $("#edit-modal").hidden = true; });
+
+async function handlePick(input, kind) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const st = $("#edit-img-status");
+  st.className = "img-status";
+  st.textContent = "بنجهّز الصورة…";
+  try {
+    const spec = kind === "photo"
+      ? { w: 320, h: 320, target: 90000 }
+      : { w: 1080, h: 360, target: 260000 };
+    const res = await shrinkFile(file, spec.w, spec.h, spec.target);
+    if (res.bytes > spec.target) {
+      st.className = "img-status bad";
+      st.textContent = `الصورة كبيرة أوي حتى بعد الضغط (${Math.round(res.bytes / 1024)} كيلوبايت). جرّب صورة أبسط.`;
+      return;
+    }
+    if (kind === "photo") {
+      state.editPhoto = res.data;
+      const av = $("#edit-avatar");
+      av.textContent = ""; av.style.backgroundImage = `url("${res.data}")`;
+    } else {
+      state.editCover = res.data;
+    }
+    st.className = "img-status ok";
+    st.textContent = `${kind === "photo" ? "صورة البروفايل" : "صورة الغلاف"} جاهزة: ${Math.round(res.bytes / 1024)} كيلوبايت بعد الضغط.`;
+  } catch {
+    st.className = "img-status bad";
+    st.textContent = "مش عارف أقرا الصورة دي.";
+  }
+}
+$("#edit-photo-file").addEventListener("change", (e) => handlePick(e.target, "photo"));
+$("#edit-cover-file").addEventListener("change", (e) => handlePick(e.target, "cover"));
+
+$("#edit-save").addEventListener("click", async () => {
+  if (!state.user) return;
+  const uid = state.user.uid;
+  const name = $("#edit-name").value.trim();
+  const handle = $("#edit-username").value.trim().toLowerCase().replace(/^@/, "");
+  const bio = $("#edit-bio").value.trim();
+  const err = $("#edit-error");
+  err.textContent = "";
+  if (name.length < 2) { err.textContent = "الاسم لازم حرفين على الأقل."; return; }
+  if (handle && !/^[a-z0-9_]{3,20}$/.test(handle)) {
+    err.textContent = "اسم المستخدم: حروف إنجليزية صغيرة وأرقام و _ ، من ٣ لـ ٢٠ حرف.";
+    return;
+  }
+  const btn = $("#edit-save");
+  btn.disabled = true;
+  try {
+    const current = state.users[uid] || {};
+    if (handle && handle !== current.username) {
+      try {
+        await claimUsername(handle);
+      } catch (ex) {
+        if (ex.code === "username-taken") { err.textContent = "اسم المستخدم ده محجوز، جرّب غيره."; return; }
+        throw ex;
+      }
+    }
+    const fields = { displayName: name, bio };
+    if (state.editPhoto) {
+      await saveMedia(uid, "photo", state.editPhoto);
+      fields.avatarThumb = await shrinkDataUrl(state.editPhoto, 96, 96, 9000);
+      fields.hasPhoto = true;
+    }
+    if (state.editCover) await saveMedia(uid, "cover", state.editCover);
+    await updateProfileFields(uid, fields);
+    await setAuthName(name);
+    $("#edit-modal").hidden = true;
+    if (state.profileUid === uid) renderProfile();
+    renderFeed();
+  } catch (ex) {
+    err.textContent = ex?.message || "الحفظ فشل، جرّب تاني.";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 /* --------------------------------- boot --------------------------------- */
 watchAuth((user) => {
   state.user = user;
@@ -597,5 +858,11 @@ watchAuth((user) => {
     if (err) { console.error(err); return; }
     state.discussions = rows;
     renderFeed();
+  }));
+  state.unsubs.push(watchUsers((map) => {
+    state.users = map;
+    renderFeed();
+    if (state.screen === "post") renderComments();
+    if (state.screen === "profile") renderProfile();
   }));
 });
