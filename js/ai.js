@@ -45,7 +45,8 @@ function buildPrompt({ title, body, comments }) {
   "clusters": [ { "label": "اسم المجموعة بالفصحى", "labelEg": "اسم المجموعة بالمصري", "stance": "agree|disagree|mixed", "gist": "الفكرة المشتركة", "commentIds": ["id1","id2"] } ],
   "agreements": [ { "text": "نقطة اتفاق", "commentIds": ["id1"] } ],
   "disagreements": [ { "text": "نقطة خلاف", "commentIds": ["id2","id3"] } ],
-  "topOpinions": [ { "text": "الرأي الأكتر تكرارًا", "commentIds": ["id1","id2","id3"] } ]
+  "topOpinions": [ { "text": "الرأي الأكتر تكرارًا", "commentIds": ["id1","id2","id3"] } ],
+  "openQuestions": [ { "text": "سؤال اتسأل ومحدش رد عليه", "commentIds": ["id1"] } ]
 }`,
     "",
     "خلي بالك: commentIds لازم تكون معرّفات موجودة في القايمة فوق بالحرف. متكتبش أي أرقام أو أعداد."
@@ -193,6 +194,9 @@ function normalize(parsed, comments) {
     agreements: cleanList(parsed.agreements),
     disagreements: cleanList(parsed.disagreements),
     topOpinions: cleanList(parsed.topOpinions),
+    // Questions people actually asked that nobody answered. Every one carries
+    // the comment that asked it, so an invented question cannot survive.
+    openQuestions: cleanList(parsed.openQuestions).slice(0, 5),
     model: gemini.model || "apps-script",
     generatedAt: Date.now(),
     basedOnCount: comments.length,

@@ -72,13 +72,13 @@ export function watchDiscussions(cb) {
   );
 }
 
-export async function createDiscussion({ title, body, communityId }) {
+export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null }) {
   const u = auth.currentUser;
   const ref = doc(collection(db, "posts"));
   const batch = writeBatch(db);
   batch.set(doc(db, "rate", u.uid), { lastPost: serverTimestamp() }, { merge: true });
   batch.set(ref, {
-    kind: "discussion",
+    kind,
     title: title.trim(),
     body: body.trim(),
     authorId: u.uid,
@@ -88,7 +88,8 @@ export async function createDiscussion({ title, body, communityId }) {
     lastActivityAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
     communityId: communityId || null,
-    visibility: "public"
+    visibility: "public",
+    ...(poll && poll.length ? { poll: { options: poll } } : {})
   });
   await batch.commit();
   return ref.id;
@@ -183,27 +184,35 @@ export function watchMessages(cid, cb) {
   return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))));
 }
 
-export async function sendMessage(cid, otherUid, text, names) {
+export async function sendMessage(cid, otherUid, text, names, image) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const clean = String(text || "").trim().slice(0, 2000);
-  if (!clean) return;
+  if (!clean && !image) return;
   const chatRef = doc(db, "chats", cid);
   const batch = writeBatch(db);
   batch.set(doc(collection(db, "chats", cid, "messages")), {
-    senderId: u.uid, text: clean, createdAt: serverTimestamp()
+    senderId: u.uid, text: clean, createdAt: serverTimestamp(), image: image || null
   });
   // The chat document is created by the first message, so an empty conversation
   // never exists and costs nothing.
   batch.set(chatRef, {
     members: [u.uid, otherUid],
     names: names || {},
-    lastText: clean.slice(0, 120),
+    lastText: clean ? clean.slice(0, 120) : "📷 صورة",
     lastAt: serverTimestamp(),
     lastSender: u.uid,
     unread: { [otherUid]: increment(1) }
   }, { merge: true });
   await batch.commit();
+}
+
+// Clearing a message from one person's own view. The other side keeps theirs:
+// deleting for both would silently rewrite someone else's history.
+export async function deleteMessageForMe(cid, messageId, uid) {
+  await updateDoc(doc(db, "chats", cid, "messages", messageId), {
+    deletedFor: arrayUnion(uid)
+  });
 }
 
 export async function markChatRead(cid, uid) {
@@ -605,4 +614,66 @@ export async function markAllNotificationsRead(uid, ids) {
 
 export async function deleteNotification(uid, id) {
   await deleteDoc(doc(db, "notifications", uid, "items", id));
+}
+
+// ---- saved discussions (stage C) ------------------------------------------
+//
+// A bookmark lives under the person who made it, so what someone saved is
+// theirs alone and the discussion itself is never touched.
+export function watchBookmarks(uid, cb) {
+  const q = query(collection(db, "bookmarks", uid, "items"), orderBy("createdAt", "desc"), limit(100));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+    (err) => { console.error(err); cb([]); });
+}
+
+export async function setBookmark(postId, on) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const ref = doc(db, "bookmarks", u.uid, "items", postId);
+  if (on) await setDoc(ref, { postId, createdAt: serverTimestamp() });
+  else await deleteDoc(ref);
+}
+
+export async function fetchPostsByIds(ids) {
+  const out = [];
+  for (const id of ids) {
+    try {
+      const s = await getDoc(doc(db, "posts", id));
+      if (s.exists()) out.push({ id: s.id, ...s.data() });
+    } catch (e) { console.error(e); }
+  }
+  return out;
+}
+
+// ---- polls (stage C) ------------------------------------------------------
+//
+// A vote is a document per voter, not a counter, so a tally is counted from the
+// people who voted and no client can set a number. You may change your vote.
+export function watchVotes(postId, cb) {
+  return onSnapshot(collection(db, "posts", postId, "votes"),
+    (snap) => cb(snap.docs.map((d) => ({ uid: d.id, ...d.data() }))),
+    (err) => { console.error(err); cb([]); });
+}
+
+export async function castVote(postId, optionIndex) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  await setDoc(doc(db, "posts", postId, "votes", u.uid),
+    { optionIndex, createdAt: serverTimestamp() }, { merge: true });
+}
+
+// ---- settings (stage E) ---------------------------------------------------
+//
+// Dialect, text size, motion and what the person wants to be told about. Kept
+// beside the profile rather than inside it, so the profile document keeps its
+// narrow update rule.
+export function watchPrefs(uid, cb) {
+  return onSnapshot(doc(db, "users", uid, "prefs", "app"),
+    (s) => cb(s.exists() ? s.data() : {}),
+    (err) => { console.error(err); cb({}); });
+}
+
+export async function savePrefs(uid, prefs) {
+  await setDoc(doc(db, "users", uid, "prefs", "app"),
+    { ...prefs, updatedAt: serverTimestamp() }, { merge: true });
 }

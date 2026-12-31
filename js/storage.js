@@ -34,7 +34,10 @@ export const BACKEND = PROVIDER_CLOUDINARY;
 export const LIMITS = {
   photo: { maxBytes: 400 * 1024, width: 480,  height: 480, targetBytes: 110 * 1024, label: "٤٠٠ كيلوبايت" },
   cover: { maxBytes: 400 * 1024, width: 1440, height: 480, targetBytes: 300 * 1024, label: "٤٠٠ كيلوبايت" },
-  thumb: { maxBytes: 20 * 1024,  width: 96,   height: 96,  targetBytes: 9 * 1024,   label: "٢٠ كيلوبايت" }
+  thumb: { maxBytes: 20 * 1024,  width: 96,   height: 96,  targetBytes: 9 * 1024,   label: "٢٠ كيلوبايت" },
+  // a picture sent in a private message: shrunk on the device, and fitted inside
+  // the box rather than cropped, so nothing the sender chose is cut off
+  chat:  { maxBytes: 400 * 1024, width: 1280, height: 1280, targetBytes: 200 * 1024, fit: true, label: "٤٠٠ كيلوبايت" }
 };
 
 function loadImg(src) {
@@ -53,7 +56,28 @@ async function toImage(source) {
 
 // Best quality that fits: start near lossless, step down only as far as needed,
 // and only if it still does not fit shrink the dimensions and try again.
-async function encode(img, width, height, targetBytes) {
+async function encode(img, width, height, targetBytes, fit) {
+  if (fit) {
+    // contain: the whole picture inside the box, never upscaled, never cropped
+    const scale = Math.min(width / img.width, height / img.height, 1);
+    const fw = Math.max(1, Math.round(img.width * scale));
+    const fh = Math.max(1, Math.round(img.height * scale));
+    for (let round = 0; round < 3; round++) {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(fw * Math.pow(0.8, round)));
+      canvas.height = Math.max(1, Math.round(fh * Math.pow(0.8, round)));
+      const ctx = canvas.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      for (let q = 0.9; q >= 0.4; q -= 0.06) {
+        const data = canvas.toDataURL("image/jpeg", q);
+        const bytes = Math.round(data.length * 0.75);
+        if (bytes <= targetBytes) return { data, bytes, quality: Number(q.toFixed(2)), width: canvas.width, height: canvas.height };
+      }
+    }
+    return { data: null, bytes: Infinity, quality: 0, width: fw, height: fh };
+  }
   let w = width, h = height;
   for (let round = 0; round < 3; round++) {
     const canvas = document.createElement("canvas");
@@ -81,7 +105,7 @@ async function encode(img, width, height, targetBytes) {
 export async function preview(source, kind) {
   const limit = LIMITS[kind];
   const img = await toImage(source);
-  const out = await encode(img, limit.width, limit.height, limit.targetBytes);
+  const out = await encode(img, limit.width, limit.height, limit.targetBytes, !!limit.fit);
   return { dataUrl: out.data, bytes: out.bytes, quality: out.quality, width: out.width, height: out.height };
 }
 
@@ -101,7 +125,7 @@ export function cloudinaryUrl(publicId, transform) {
 async function cloudinaryPut(uid, kind, source) {
   const limit = LIMITS[kind];
   const img = await toImage(source);
-  const out = await encode(img, limit.width, limit.height, limit.targetBytes);
+  const out = await encode(img, limit.width, limit.height, limit.targetBytes, !!limit.fit);
   if (!out.data) throw new Error("مش عارف أجهّز الصورة");
   const blob = await (await fetch(out.data)).blob();
   const form = new FormData();
