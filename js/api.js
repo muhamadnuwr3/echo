@@ -15,7 +15,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
-  serverTimestamp, Timestamp, runTransaction, writeBatch, updateDoc,
+  serverTimestamp, Timestamp, runTransaction, writeBatch, updateDoc, deleteDoc,
   arrayUnion, arrayRemove, where, getDoc
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
@@ -161,23 +161,38 @@ export async function updateProfileFields(uid, fields) {
   await setDoc(doc(db, "users", uid), { ...fields, updatedAt: serverTimestamp() }, { merge: true });
 }
 
-// A username is claimed by creating a document whose id IS the handle. Firestore
-// makes that create atomic, so two people racing for the same handle cannot both
-// win: the second transaction sees the document and is refused.
+// A handle is owned by the usernames/{handle} document, not by the copy of the
+// name on the profile. The claim document is the only thing that decides who
+// owns a handle, so it is the only thing this function consults.
+// Idempotent on purpose: claiming a handle you already own is a success, not a
+// conflict. That is what lets someone save their profile twice, or recover a
+// profile whose name field never got written.
 export async function claimUsername(handle) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const ref = doc(db, "usernames", handle);
-  await runTransaction(db, async (tx) => {
+  return runTransaction(db, async (tx) => {
     const snap = await tx.get(ref);
     if (snap.exists()) {
+      const owner = snap.data().uid;
+      if (owner === u.uid) return { handle, alreadyMine: true };
       const err = new Error("taken");
       err.code = "username-taken";
       throw err;
     }
     tx.set(ref, { uid: u.uid, createdAt: serverTimestamp() });
+    return { handle, alreadyMine: false };
   });
-  await updateProfileFields(u.uid, { username: handle });
+}
+
+// Renaming frees the old handle, otherwise it would be held forever by someone
+// who no longer uses it.
+export async function releaseUsername(handle) {
+  const u = auth.currentUser;
+  if (!u || !handle) return;
+  const ref = doc(db, "usernames", handle);
+  const snap = await getDoc(ref);
+  if (snap.exists() && snap.data().uid === u.uid) await deleteDoc(ref);
 }
 
 export function watchMedia(uid, kind, cb) {

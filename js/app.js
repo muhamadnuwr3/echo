@@ -2,7 +2,7 @@ import {
   watchAuth, signUp, signIn, signOutUser, setAuthName, ensureUserDoc,
   watchDiscussions, createDiscussion, watchPost, watchComments, addComment, toggleLike,
   watchSummary, lockSummary, saveSummary, releaseLock,
-  watchUser, watchUsers, updateProfileFields, claimUsername,
+  watchUser, watchUsers, updateProfileFields, claimUsername, releaseUsername,
   watchFollowing, watchFollowers, setFollow, watchUserPosts
 } from "./api.js";
 import { generateSummary, aiEnabled } from "./ai.js";
@@ -56,6 +56,7 @@ const timeAgo = (ts) => {
 const AV_COLORS = ["#0f766e", "#7a5af8", "#b54708", "#175cd3", "#c01048", "#067647", "#93370d", "#5925dc"];
 function avatarFor(authorId, authorName, cls) {
   const known = state.users[authorId] || {};
+  const gone = Boolean(authorId) && !state.users[authorId];
   const name = (authorName || known.displayName || "مستخدم").trim();
   const parts = name.split(/\s+/).filter(Boolean);
   const initials = parts[0]?.[0] || "؟";
@@ -71,6 +72,7 @@ function avatarFor(authorId, authorName, cls) {
   } else {
     a.style.background = AV_COLORS[h % AV_COLORS.length];
   }
+  if (gone) a.classList.add("av-gone");
   if (authorId) {
     a.style.cursor = "pointer";
     a.addEventListener("click", (e) => { e.stopPropagation(); openProfile(authorId); });
@@ -170,6 +172,7 @@ function renderFeed() {
     const who = el("div", "author-row");
     who.append(avatarFor(d.authorId, d.authorName));
     const nm = el("span", "author-name", d.authorName || "مستخدم");
+    if (d.authorId && !state.users[d.authorId]) nm.append(el("span", "gone-tag", " · حساب محذوف"));
     who.append(nm);
     card.append(who);
     card.append(el("div", "post-title", d.title));
@@ -441,7 +444,9 @@ function renderComments() {
     wrap.append(avatarFor(c.authorId, c.authorName));
     const main = el("div", "c-main");
     const top = el("div", "comment-top");
-    top.append(el("span", "comment-author", c.authorName || "مستخدم"));
+    const ca = el("span", "comment-author", c.authorName || "مستخدم");
+    if (c.authorId && !state.users[c.authorId]) ca.append(el("span", "gone-tag", " · حساب محذوف"));
+    top.append(ca);
     top.append(el("span", "comment-time", timeAgo(c.createdAt)));
     main.append(top);
     main.append(el("div", "comment-body", c.body));
@@ -649,12 +654,12 @@ function openProfile(uid) {
   if (!uid) return;
   stopProfileWatch();
   state.profileUid = uid;
-  state.profileUser = null; state.profilePosts = [];
+  state.profileUser = null; state.profileLoaded = false; state.profilePosts = [];
   state.profilePhoto = null; state.profileCover = null;
   state.followers = 0; state.following = 0;
   show("profile");
   renderProfile();
-  state.punsubs.push(watchUser(uid, (u) => { state.profileUser = u; renderProfile(); }));
+  state.punsubs.push(watchUser(uid, (u) => { state.profileUser = u; state.profileLoaded = true; renderProfile(); }));
   state._photoKey = null; state._coverKey = null;
   state._photoUnsub = null; state._coverUnsub = null;
   state.punsubs.push(watchUserPosts(uid, (rows) => { state.profilePosts = rows; renderProfile(); }));
@@ -685,9 +690,12 @@ function profilePostCard(d) {
 function renderProfile() {
   const u = state.profileUser || {};
   const isMe = Boolean(state.user && state.user.uid === state.profileUid);
-  $("#profile-name").textContent = u.displayName || "…";
-  $("#profile-handle").textContent = u.username ? "@" + u.username : "";
-  $("#profile-bio").textContent = u.bio || "";
+  const missing = state.profileLoaded && !state.profileUser;
+  $("#profile-name").textContent = missing ? "حساب محذوف" : (u.displayName || "…");
+  $("#profile-handle").textContent = missing ? "" : (u.username ? "@" + u.username : "");
+  $("#profile-bio").textContent = missing
+    ? "الحساب ده مش موجود أو اتشال. نقاشاته لسه هنا."
+    : (u.bio || "");
 
   const av = $("#profile-avatar");
   const pic = state.profilePhoto || storage.thumbOf(u);
@@ -706,7 +714,7 @@ function renderProfile() {
   stats.append(mk(state.profilePosts.length, "نقاش"), mk(state.followers, "متابع"), mk(state.following, "يتابع"));
 
   const action = $("#profile-action");
-  action.hidden = false;
+  action.hidden = missing;
   if (!state.user) {
     action.textContent = "سجّل دخولك عشان تتابع";
     action.className = "btn";
@@ -810,7 +818,10 @@ $("#edit-save").addEventListener("click", async () => {
   btn.disabled = true;
   try {
     const current = state.users[uid] || {};
-    if (handle && handle !== current.username) {
+    const previous = (current.username || "").trim();
+    // The claim document decides ownership, so this is safe to repeat: it only
+    // fails when the handle genuinely belongs to someone else.
+    if (handle) {
       try {
         await claimUsername(handle);
       } catch (ex) {
@@ -818,13 +829,16 @@ $("#edit-save").addEventListener("click", async () => {
         throw ex;
       }
     }
-    const fields = { displayName: name, bio };
+    const fields = { displayName: name, bio, username: handle || "" };
     if (state.editPhoto) {
       fields.photo = await storage.put(uid, "photo", state.editPhoto);
       fields.thumb = await storage.put(uid, "thumb", state.editPhoto);
     }
     if (state.editCover) fields.cover = await storage.put(uid, "cover", state.editCover);
     await updateProfileFields(uid, fields);
+    if (previous && previous !== handle) {
+      try { await releaseUsername(previous); } catch (e) { console.warn("old handle kept", e); }
+    }
     await setAuthName(name);
     $("#edit-modal").hidden = true;
     if (state.profileUid === uid) renderProfile();
