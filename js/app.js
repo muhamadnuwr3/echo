@@ -13,7 +13,7 @@ import {
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport
 } from "./api.js";
-import { generateSummary, aiEnabled } from "./ai.js";
+import { generateSummary, aiEnabled, askDiscussion } from "./ai.js";
 import * as storage from "./storage.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -62,7 +62,8 @@ const state = {
   communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed",
   dms: [], dmUnsubs: [], chatOther: null, messages: [], msgUnsub: null,
   blocked: new Set(), blockedUnsub: null, reportTarget: null,
-  suspended: null, suspUnsub: null, reports: [], modUnsub: null, isOwner: false
+  suspended: null, suspUnsub: null, reports: [], modUnsub: null, isOwner: false,
+  askAnswer: null, askBusy: false, askError: ""
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -785,6 +786,65 @@ function renderSuspension() {
   box.append(ap);
 }
 
+
+/* ------------------------------ ask about it ------------------------------ */
+function renderAsk() {
+  const box = $("#ask-panel");
+  if (!box) return;
+  box.innerHTML = "";
+  if (state.askBusy) {
+    box.append(el("div", "ask-busy", "بيدوّر في تعليقات النقاش…"));
+    return;
+  }
+  if (state.askError) {
+    box.append(el("div", "ask-error", state.askError));
+    return;
+  }
+  const a = state.askAnswer;
+  if (!a) return;
+  const card = el("div", "ask-answer" + (a.found ? "" : " miss"));
+  card.append(document.createTextNode(a.text));
+  if (a.found && a.commentIds.length) {
+    const row = el("div");
+    const b = el("button", "ask-cite");
+    b.type = "button";
+    b.innerHTML = SVG(ICON.source, 11) + `<span>${a.commentIds.length} تعليق استندت عليهم</span>`;
+    b.addEventListener("click", () => openSources(a.commentIds));
+    row.append(b);
+    card.append(row);
+  }
+  box.append(card);
+}
+
+on("#ask-form", "submit", async (e) => {
+  e.preventDefault();
+  const input = $("#ask-input");
+  const q = input.value.trim();
+  if (!q) return;
+  if (state.signedOut || !state.user) { show("auth"); return; }
+  if (!aiEnabled) { state.askError = "الذكاء الاصطناعي مش متاح دلوقتي."; renderAsk(); return; }
+  if (state.askBusy) return;
+  state.askBusy = true; state.askError = ""; state.askAnswer = null;
+  renderAsk();
+  const btn = $("#ask-submit");
+  btn.disabled = true;
+  try {
+    const answer = await askDiscussion({
+      title: state.post?.title || "",
+      body: state.post?.body || "",
+      comments: state.comments,
+      question: q
+    });
+    state.askAnswer = answer;
+  } catch (ex) {
+    state.askError = ex?.message || "مش عارف أجاوب دلوقتي. جرّب تاني.";
+  } finally {
+    state.askBusy = false;
+    btn.disabled = false;
+    renderAsk();
+  }
+});
+
 function show(screen) {
   state.screen = screen;
   ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
@@ -986,6 +1046,8 @@ function openPost(postId) {
   state.postId = postId;
   state.post = null; state.comments = []; state.summary = null;
   state.replyTo = null; state.highlight = new Set();
+  state.askAnswer = null; state.askBusy = false; state.askError = "";
+  const ap = $("#ask-panel"); if (ap) ap.innerHTML = "";
   show("post");
   $("#post-title").textContent = "…";
   $("#post-body").textContent = "";
