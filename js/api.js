@@ -11,7 +11,8 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
 import {
   getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
-  signInWithEmailAndPassword, signOut, updateProfile
+  signInWithEmailAndPassword, signOut, updateProfile,
+  sendEmailVerification, reload
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
@@ -855,4 +856,75 @@ export async function sendRoomMessage(id, text) {
 
 export async function setRoomClosed(id, closed) {
   await updateDoc(doc(db, "rooms", id), { closed: Boolean(closed), lastAt: serverTimestamp() });
+}
+
+// ---- sessions and devices (pre-launch gate) ------------------------------
+//
+// Every signed-in device keeps one document under its own account. Clearing
+// them all is "log out everywhere": the other devices are watching their own
+// document, and when it disappears they sign themselves out. No server, no
+// admin key, and nothing that costs money.
+export function watchSessions(uid, cb) {
+  const q = query(collection(db, "users", uid, "sessions"), limit(20));
+  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+    (err) => { console.error(err); cb([]); });
+}
+
+export function watchMySession(uid, sid, cb) {
+  return onSnapshot(doc(db, "users", uid, "sessions", sid),
+    (s) => cb(s.exists() ? { id: s.id, ...s.data() } : null),
+    (err) => { console.error(err); cb(null); });
+}
+
+function deviceLabel() {
+  const ua = navigator.userAgent || "";
+  if (/Android/i.test(ua)) return "أندرويد";
+  if (/iPhone|iPad|iPod/i.test(ua)) return "آيفون";
+  if (/Windows/i.test(ua)) return "ويندوز";
+  if (/Mac OS X/i.test(ua)) return "ماك";
+  if (/Linux/i.test(ua)) return "لينكس";
+  return "جهاز";
+}
+
+export async function startSession(uid) {
+  const ref = doc(collection(db, "users", uid, "sessions"));
+  await setDoc(ref, {
+    device: deviceLabel(),
+    ua: (navigator.userAgent || "").slice(0, 180),
+    createdAt: serverTimestamp(),
+    lastSeen: serverTimestamp()
+  });
+  return ref.id;
+}
+
+export async function touchSession(uid, sid) {
+  try { await updateDoc(doc(db, "users", uid, "sessions", sid), { lastSeen: serverTimestamp() }); }
+  catch (e) { /* the session was cleared elsewhere; the watcher signs us out */ }
+}
+
+export async function endSession(uid, sid) {
+  try { await deleteDoc(doc(db, "users", uid, "sessions", sid)); } catch (e) { console.error(e); }
+}
+
+export async function clearAllSessions(uid) {
+  const snap = await getDocs(query(collection(db, "users", uid, "sessions"), limit(50)));
+  const batch = writeBatch(db);
+  snap.docs.forEach((d) => batch.delete(d.ref));
+  await batch.commit();
+}
+
+// ---- email verification (pre-launch gate) --------------------------------
+// Firebase sends the mail itself, which is free on the Spark plan. The account
+// works while unverified, but the app says so plainly and offers to send again.
+export async function sendVerification() {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  await sendEmailVerification(u);
+}
+
+export async function refreshVerification() {
+  const u = auth.currentUser;
+  if (!u) return false;
+  await reload(u);
+  return Boolean(u.emailVerified);
 }

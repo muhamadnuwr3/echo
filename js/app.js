@@ -13,6 +13,8 @@ import {
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
   setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
+  watchSessions, watchMySession, startSession, touchSession, endSession, clearAllSessions,
+  sendVerification, refreshVerification,
   watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
   watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs
 } from "./api.js";
@@ -84,7 +86,8 @@ const state = {
   askAnswer: null, askBusy: false, askError: "", voice: null,
   bookmarks: new Set(), savedPosts: [], votes: [], voteUnsub: null,
   stories: [], rooms: [], roomId: null, room: null, roomMessages: [], roomUnsubs: [],
-  prefs: {}, savedBack: "feed"
+  prefs: {}, savedBack: "feed",
+  sessionId: null, sessions: [], sessionTimer: null, mySessionUnsub: null, legalBack: "feed"
 };
 
 /* ------------------------------- helpers -------------------------------- */
@@ -1012,7 +1015,7 @@ on("#ask-form", "submit", async (e) => {
 function show(screen) {
   state.screen = screen;
   ["auth", "feed", "post", "profile", "notif", "search", "communities", "community", "dms", "chat", "moderation",
-   "explore", "saved", "settings", "rooms", "room"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
+   "explore", "saved", "settings", "rooms", "room", "terms", "privacy"].forEach((s) => { $(`#screen-${s}`).hidden = s !== screen; });
   $("#topbar-user").hidden = false;
   $("#topbar-user").textContent = state.user
     ? (state.user.displayName || state.user.email)
@@ -1042,6 +1045,8 @@ on("#auth-form", "submit", async (e) => {
     if (mode === "up") {
       if (name.length < 2) throw new Error("اكتب اسمك الأول");
       await signUp(email, pass, name);
+      // The mail is sent once at sign-up; the banner offers to send it again.
+      try { await sendVerification(); } catch (e) { console.error(e); }
     } else {
       await ensureUserDoc(await signIn(email, pass));
     }
@@ -2203,6 +2208,12 @@ watchAuth((user) => {
   state.unsubs.push(watchStories((rows) => { state.stories = rows; renderStories(); }));
   state.unsubs.push(watchRooms((rows) => { state.rooms = rows; if (state.screen === "rooms") renderRooms(); }));
   if (user) {
+    startMySession();
+    renderVerifyBanner();
+    state.unsubs.push(watchSessions(user.uid, (rows) => {
+      state.sessions = rows;
+      if (state.screen === "settings") renderSessions();
+    }));
     state.unsubs.push(watchBookmarks(user.uid, (rows) => {
       state.bookmarks = new Set(rows.map((r) => r.id));
       if (state.screen === "saved") renderSaved();
@@ -2215,6 +2226,11 @@ watchAuth((user) => {
   } else {
     state.bookmarks = new Set();
     state.prefs = {};
+    state.sessions = [];
+    state.sessionId = null;
+    if (state.sessionTimer) { clearInterval(state.sessionTimer); state.sessionTimer = null; }
+    if (state.mySessionUnsub) { try { state.mySessionUnsub(); } catch {} state.mySessionUnsub = null; }
+    renderVerifyBanner();
   }
   state.unsubs.push(watchUsers((map) => {
     state.users = map;
@@ -2526,6 +2542,7 @@ function renderSettings() {
   nameRow.append(nl, nb);
   box.append(nameRow);
 
+  renderSessions();
   const out = el("button", "btn ghost", "تسجيل الخروج");
   out.type = "button";
   out.addEventListener("click", () => signOutUser());
@@ -3018,3 +3035,144 @@ on("#more-explore", "click", () => { $("#more-modal").hidden = true; openExplore
 on("#more-rooms", "click", () => { $("#more-modal").hidden = true; openRooms(); });
 on("#more-saved", "click", () => { $("#more-modal").hidden = true; openSaved(); });
 on("#more-mod", "click", () => { $("#more-modal").hidden = true; openModeration(); });
+
+/* ======================= the pre-launch gate ============================= */
+// 1. Terms and privacy, as a draft he has to read before they go live.
+const LEGAL = {
+  terms: [
+    ["مسودة للمراجعة", "النص ده مسودة كتبها فريق البناء، ومحتاج مراجعة صاحب الموقع قبل ما يبقى نهائي. أي حاجة هنا مش استشارة قانونية."],
+    ["الخدمة", "WASLA منصة نقاشات. تقدر تقرا كزائر، وتحتاج حساب عشان تنشر أو تعلّق أو تبعت رسالة."],
+    ["حسابك", "انت مسؤول عن الباسورد وعن كل حاجة تتحصل من حسابك. الاسم اللي بتكتبه والصور اللي بتحطها مسؤوليتك."],
+    ["اللي ممنوع", "ممنوع التهديد، والكراهية، والتحرش، ونشر بيانات حد من غير إذنه، والإعلانات المتخفية، وأي محتوى مخالف للقانون. ممنوع كمان استخدام آلي لجمع المحتوى أو إغراق الموقع."],
+    ["المحتوى بتاعك", "انت بتحتفظ بملكية كلامك. لما تنشر، انت بتدّي المنصة حق إنها تعرضه وبتخزنه عشان تشتغل الخدمة، وده بس."],
+    ["الإشراف", "صاحب الموقع يقدر يخفي محتوى أو يشيله أو يوقف حساب، بسبب مكتوب ومسجّل. الإيقاف ممكن يكون لمدة أو دائم."],
+    ["الذكاء الاصطناعي", "الملخصات والأسئلة والترجمة بتتولد آليًا من كلام المشاركين. مش أحكام، ومش آراء المنصة، وممكن تغلط. المصادر بتتعرض عشان تراجعها بنفسك."],
+    ["الاستطلاعات", "نتايج التصويت بتعبّر عن اللي شاركوا بس، مش عن كل الناس، ومش معناها إن الرأي الأكتر صح."],
+    ["إيقاف الخدمة", "المنصة ممكن تتغير أو تتوقف. بنحاول ننبه قبل أي حاجة كبيرة، لكن مفيش ضمان إن الخدمة هتفضل شغالة للأبد."],
+    ["التواصل", "أي شكوى أو طلب بيتبعت من شاشة الإبلاغات جوه الموقع، وبتوصل لصاحب الموقع."]
+  ],
+  privacy: [
+    ["مسودة للمراجعة", "النص ده مسودة، ومحتاج مراجعة صاحب الموقع قبل النشر. مش استشارة قانونية."],
+    ["إيه اللي بنجمعه", "الإيميل والباسورد (الباسورد مشفّر ومحدش بيشوفه)، والاسم اللي تختاره، والصورة لو حطيتها، والنقاشات والتعليقات واللايكات والرسائل اللي بتكتبها، والتصويتات، والإبلاغات اللي بتبعتها، وبيانات تقنية بسيطة زي نوع الجهاز ووقت آخر ظهور."],
+    ["إيه اللي بيبان للناس", "اسمك وصورتك ونقاشاتك وتعليقاتك وردودك ولايكاتك وتصويتاتك في الاستطلاعات، وأي حاجة تنشرها في مجتمع. القصص بتختفي بعد ٢٤ ساعة."],
+    ["إيه اللي بيبقى خاص", "الرسائل الخاصة بتشوفها انت والطرف التاني بس، والإبلاغات بيشوفها صاحب الموقع بس، والمحفوظات والإعدادات والجلسات بتاعتك انت بس. لو مسحت رسالة «من عندك»، بتختفي من شاشتك وبتفضل عند الطرف التاني."],
+    ["الذكاء الاصطناعي", "لما تطلب ملخص أو سؤال أو ترجمة، بيتبعت نص النقاش لخدمة Gemini من جوجل عشان ترد. مش بيتبعت إيميلك ولا باسوردك. الردود بتتخزن مع النقاش عشان تظهر لكل اللي بيقرا."],
+    ["الصور والصوت", "الصور والتسجيلات بتترفع لـCloudinary، والملفات بتتصغّر على جهازك قبل الرفع. الصوت محدود بدقيقة."],
+    ["مين بيشوف بياناتك", "محدش بيبيع بياناتك. مفيش إعلانات موجهة. الخدمات اللي بتشتغل معانا هي Firebase من جوجل للتخزين والدخول، وGemini للذكاء الاصطناعي، وCloudinary للصور والصوت."],
+    ["مدة الاحتفاظ", "بنحتفظ بالمحتوى طول ما الحساب موجود. القصص بتختفي بعد ٢٤ ساعة، والإشعارات بتتشال لما تقراها."],
+    ["حذف حسابك", "تقدر تطلب حذف حسابك من شاشة الإعدادات. الحذف بيشيل حساب الدخول وبياناتك الشخصية. نقاشاتك وتعليقاتك ممكن تفضل معروضة من غير اسمك، لأنها بقت جزء من نقاش ناس تانية، ولو عايز تشيلها كلها اكتب ده في الطلب."],
+    ["حقوقك", "تقدر تطلب نسخة من بياناتك، أو تصححها، أو تطلب حذفها، من شاشة الإبلاغات أو من الإعدادات."],
+    ["الأطفال", "المنصة مش للأطفال تحت ١٣ سنة."]
+  ]
+};
+
+function renderLegal(kind) {
+  const body = $(kind === "terms" ? "#terms-body" : "#privacy-body");
+  if (!body) return;
+  body.innerHTML = "";
+  LEGAL[kind].forEach(([title, text], i) => {
+    if (i === 0 && title === "مسودة للمراجعة") {
+      body.append(el("div", "draft", text));
+      return;
+    }
+    body.append(el("h2", null, title));
+    body.append(el("p", null, text));
+  });
+}
+
+function openLegal(kind) {
+  state.legalBack = state.screen;
+  show(kind === "terms" ? "terms" : "privacy");
+  renderLegal(kind);
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-legal]");
+  if (b) openLegal(b.getAttribute("data-legal"));
+});
+on("#terms-back", "click", () => show(state.legalBack || "feed"));
+on("#privacy-back", "click", () => show(state.legalBack || "feed"));
+
+// 2. Email verification: said plainly, with a way to send again.
+function renderVerifyBanner() {
+  const box = $("#verify-banner");
+  if (!box) return;
+  const u = state.user;
+  const need = Boolean(u) && u.emailVerified === false;
+  box.hidden = !need;
+}
+
+on("#verify-send", "click", async () => {
+  const btn = $("#verify-send");
+  btn.disabled = true;
+  btn.textContent = "بنبعت…";
+  try {
+    await sendVerification();
+    btn.textContent = "اتبعت. شوف إيميلك.";
+  } catch (ex) {
+    btn.textContent = ex?.code === "auth/too-many-requests" ? "جرّب بعد شوية." : "الرابط مامشيش.";
+  } finally { setTimeout(() => { btn.disabled = false; }, 3000); }
+});
+
+// 3. Sessions and devices.
+async function startMySession() {
+  if (!state.user) return;
+  if (state.sessionId) return;
+  try {
+    state.sessionId = await startSession(state.user.uid);
+    if (state.sessionTimer) clearInterval(state.sessionTimer);
+    state.sessionTimer = setInterval(() => {
+      if (state.user && state.sessionId) touchSession(state.user.uid, state.sessionId);
+    }, 120000);
+    if (state.mySessionUnsub) { try { state.mySessionUnsub(); } catch {} }
+    // If this device's own session disappears, someone cleared it from
+    // somewhere else, so this device signs itself out.
+    state.mySessionUnsub = watchMySession(state.user.uid, state.sessionId, (s) => {
+      if (!s) {
+        if (state.sessionTimer) clearInterval(state.sessionTimer);
+        state.sessionId = null;
+        signOutUser();
+      }
+    });
+  } catch (ex) { console.error(ex); }
+}
+
+function renderSessions() {
+  const box = $("#sessions-box");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.sessions.length) { box.append(el("div", "empty", "مفيش جلسات مسجّلة.")); return; }
+  state.sessions.forEach((s) => {
+    const row = el("div", "sess-row");
+    const left = el("div", null);
+    left.append(el("div", null, (s.device || "جهاز") + (s.id === state.sessionId ? " · الجهاز ده" : "")));
+    left.append(el("div", "meta", timeAgo(s.lastSeen || s.createdAt)));
+    row.append(left);
+    if (s.id !== state.sessionId) {
+      const out = el("button", "mini", "خروج");
+      out.type = "button";
+      out.style.cssText = "background:none;border:0;color:var(--accent);font:inherit;font-size:12px;text-decoration:underline;cursor:pointer";
+      out.addEventListener("click", async () => {
+        out.disabled = true;
+        try { await endSession(state.user.uid, s.id); } catch (ex) { console.error(ex); }
+        finally { out.disabled = false; }
+      });
+      row.append(out);
+    }
+    box.append(row);
+  });
+}
+
+on("#sessions-out-all", "click", async () => {
+  if (!state.user) return;
+  if (!confirm("هتخرج من كل الأجهزة، بما فيها الجهاز ده. متأكد؟")) return;
+  const btn = $("#sessions-out-all");
+  btn.disabled = true;
+  try {
+    await clearAllSessions(state.user.uid);
+    state.sessionId = null;
+    await signOutUser();
+  } catch (ex) {
+    alert(ex?.message || "مش عارف أخرج من الأجهزة");
+  } finally { btn.disabled = false; }
+});
