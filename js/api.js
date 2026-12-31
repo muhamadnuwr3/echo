@@ -1,0 +1,148 @@
+// ---------------------------------------------------------------------------
+// WASLA data layer (ECHO is the first feature).
+// Everything the UI needs goes through this module so the rest of the network
+// can be added beside it: profiles, communities, feeds, notifications.
+// Collection layout:
+//   users/{uid}
+//   posts/{postId}                        (a discussion today, kind: 'discussion')
+//   posts/{postId}/comments/{commentId}   (parentId/rootId for replies)
+//   posts/{postId}/ai/summary             (latest generated summary)
+// ---------------------------------------------------------------------------
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import {
+  getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
+  signInWithEmailAndPassword, signOut, updateProfile
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
+import {
+  getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
+  serverTimestamp, Timestamp, runTransaction, writeBatch
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
+import { firebaseConfig } from "./config.js";
+
+const app = initializeApp(firebaseConfig);
+export const auth = getAuth(app);
+export const db = getFirestore(app);
+
+/* ------------------------------- identity ------------------------------- */
+export function watchAuth(cb) { return onAuthStateChanged(auth, cb); }
+
+export async function signUp(email, password, displayName) {
+  const cred = await createUserWithEmailAndPassword(auth, email, password);
+  await updateProfile(cred.user, { displayName });
+  await setDoc(doc(db, "users", cred.user.uid), {
+    displayName,
+    handle: email.split("@")[0],
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  return cred.user;
+}
+
+export async function signIn(email, password) {
+  return (await signInWithEmailAndPassword(auth, email, password)).user;
+}
+
+export function signOutUser() { return signOut(auth); }
+
+/* ----------------------------- discussions ------------------------------ */
+export function watchDiscussions(cb) {
+  const q = query(collection(db, "posts"), orderBy("lastActivityAt", "desc"), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() })), null),
+    (err) => cb([], err)
+  );
+}
+
+export async function createDiscussion({ title, body }) {
+  const u = auth.currentUser;
+  const ref = doc(collection(db, "posts"));
+  await setDoc(ref, {
+    kind: "discussion",
+    title: title.trim(),
+    body: body.trim(),
+    authorId: u.uid,
+    authorName: u.displayName || "مستخدم",
+    commentCount: 0,
+    createdAt: serverTimestamp(),
+    lastActivityAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    communityId: null,
+    visibility: "public"
+  });
+  return ref.id;
+}
+
+export function watchPost(postId, cb) {
+  return onSnapshot(doc(db, "posts", postId), (s) =>
+    cb(s.exists() ? { id: s.id, ...s.data() } : null)
+  );
+}
+
+export function watchComments(postId, cb) {
+  const q = query(
+    collection(db, "posts", postId, "comments"),
+    orderBy("createdAt", "asc"),
+    limit(500)
+  );
+  return onSnapshot(q, (snap) =>
+    cb(snap.docs.map((d) => ({ id: d.id, ...d.data() })))
+  );
+}
+
+export async function addComment(postId, { body, parentId = null, rootId = null }) {
+  const u = auth.currentUser;
+  const postRef = doc(db, "posts", postId);
+  const cRef = doc(collection(db, "posts", postId, "comments"));
+  // One transaction so the counter and the comment land together; the rules
+  // require the counter to move by exactly one.
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(postRef);
+    const n = (snap.data()?.commentCount || 0) + 1;
+    tx.set(cRef, {
+      authorId: u.uid,
+      authorName: u.displayName || "مستخدم",
+      body: body.trim(),
+      parentId,
+      rootId,
+      createdAt: serverTimestamp()
+    });
+    tx.update(postRef, { commentCount: n, lastActivityAt: serverTimestamp() });
+  });
+  return cRef.id;
+}
+
+/* ------------------------------ AI summary ------------------------------ */
+const summaryRef = (postId) => doc(db, "posts", postId, "ai", "summary");
+
+export function watchSummary(postId, cb) {
+  return onSnapshot(summaryRef(postId), (s) => cb(s.exists() ? s.data() : null));
+}
+
+// Short lease so two phones don't pay for the same generation at the same time.
+export async function lockSummary(postId, ttlMs = 90000) {
+  const ref = summaryRef(postId);
+  const now = Date.now();
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    const held = snap.exists() ? snap.data().lockUntil?.toMillis?.() || 0 : 0;
+    if (held > now) {
+      const err = new Error("locked");
+      err.code = "locked";
+      throw err;
+    }
+    tx.set(ref, { lockUntil: Timestamp.fromMillis(now + ttlMs) }, { merge: true });
+  });
+}
+
+export async function saveSummary(postId, payload) {
+  await setDoc(
+    summaryRef(postId),
+    { ...payload, lockUntil: null, updatedAt: serverTimestamp() },
+    { merge: true }
+  );
+}
+
+export async function releaseLock(postId) {
+  await setDoc(summaryRef(postId), { lockUntil: null }, { merge: true });
+}
