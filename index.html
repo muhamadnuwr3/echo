@@ -221,6 +221,27 @@
   .edit-photo{display:flex;align-items:center;gap:10px;margin-bottom:6px}
   .edit-photo .avatar-lg{width:56px;height:56px;font-size:20px;border-width:2px}
   [hidden]{display:none !important}
+  .bell{position:relative;background:#f2f4f7;border:0;border-radius:12px;width:38px;height:38px;font-size:16px;margin-left:6px;cursor:pointer}
+  .bell-count{position:absolute;top:-4px;left:-4px;background:#c01048;color:#fff;border-radius:999px;min-width:18px;height:18px;
+    font-size:11px;line-height:18px;text-align:center;padding:0 4px;font-weight:700}
+  .post-actions{display:flex;align-items:center;gap:6px;margin-top:8px}
+  .like-btn{display:inline-flex;align-items:center;gap:5px;background:#f2f4f7;border:0;border-radius:999px;
+    padding:6px 11px;font:inherit;font-size:12px;color:#475467;cursor:pointer;font-weight:600}
+  .like-btn.liked{background:#fde8ef;color:#c01048}
+  .like-btn:disabled{opacity:.6}
+  .owner-actions{display:flex;gap:8px;margin:10px 0 4px}
+  .owner-actions button{background:#f2f4f7;border:0;border-radius:10px;padding:7px 12px;font:inherit;font-size:12px;
+    font-weight:600;color:#475467;cursor:pointer}
+  .owner-actions .danger{background:#fde8ef;color:#c01048}
+  .notif{display:flex;gap:10px;align-items:flex-start;padding:12px 4px;border-bottom:1px solid #eaecf0;cursor:pointer}
+  .notif.unread{background:#f6fbf9}
+  .notif-body{flex:1;min-width:0}
+  .notif-text{font-size:13.5px;color:#1d2939;line-height:1.6}
+  .notif-time{font-size:11px;color:#98a2b3;margin-top:2px}
+  .comment-edit{width:100%;border:1px solid #d0d5dd;border-radius:10px;padding:8px;font:inherit;font-size:13px;margin:6px 0}
+  .mini-actions{display:flex;gap:8px;margin-top:4px}
+  .mini-actions button{background:0;border:0;color:#667085;font:inherit;font-size:11.5px;cursor:pointer;padding:0}
+  .mini-actions .danger{color:#c01048}
 </style>
 </head>
 <body>
@@ -229,6 +250,7 @@
   <div class="logo">ع</div>
   <div class="brand"><b>إيكو</b><span>ECHO · من WASLA</span></div>
   <div class="spacer"></div>
+  <button id="bell" class="bell" type="button" aria-label="التنبيهات" hidden>🔔<span id="bell-count" class="bell-count" hidden></span></button>
   <button id="topbar-user" class="user-chip"></button>
 </header>
 
@@ -266,6 +288,7 @@
     <h1 class="disc-title" id="post-title"></h1>
     <div class="disc-body" id="post-body"></div>
     <div class="stats" id="post-stats"></div>
+    <div class="owner-actions" id="post-owner"></div>
 
     <div id="summary-panel"></div>
 
@@ -289,6 +312,14 @@
 </section>
 
 
+<section id="screen-notif" hidden>
+  <main>
+    <button class="back" id="notif-back" type="button" aria-label="رجوع">←</button>
+    <h1 class="disc-title">التنبيهات</h1>
+    <div id="notif-list"></div>
+  </main>
+</section>
+
 <section id="screen-profile" hidden>
   <main>
     <button class="back" id="profile-back" type="button" aria-label="رجوع">←</button>
@@ -305,6 +336,21 @@
     <div id="profile-posts"></div>
   </main>
 </section>
+
+<div class="modal" id="edit-post-modal" hidden>
+  <div class="sheet">
+    <h2>تعديل النقاش</h2>
+    <form id="edit-post-form">
+      <input id="edit-post-title" type="text" required maxlength="200" />
+      <textarea id="edit-post-body" maxlength="5000" rows="4"></textarea>
+      <div class="row">
+        <button class="btn-ghost" type="button" id="edit-post-cancel">إلغاء</button>
+        <button class="btn" type="submit" id="edit-post-save">حفظ</button>
+      </div>
+    </form>
+    <div class="err" id="edit-post-error"></div>
+  </div>
+</div>
 
 <div class="modal" id="new-modal" hidden>
   <div class="modal-card">
