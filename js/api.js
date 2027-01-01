@@ -200,9 +200,13 @@ export async function createDiscussion({ title, body, communityId, kind = "discu
   return ref.id;
 }
 
-export function watchPost(postId, cb) {
-  return onSnapshot(doc(db, "posts", postId), (s) =>
-    cb(s.exists() ? { id: s.id, ...s.data() } : null)
+export function watchPost(postId, cb, onError) {
+  return onSnapshot(
+    doc(db, "posts", postId),
+    (s) => cb(s.exists() ? { id: s.id, ...s.data() } : null),
+    // A refused read is not the same as a missing one. The caller decides what
+    // to say, and the two answers never share a message on screen.
+    (err) => { if (onError) onError(err); else cb(null); }
   );
 }
 
@@ -1146,19 +1150,14 @@ export async function deleteAccountData(uid, handle) {
   } catch (e) { console.warn("posts not reachable for the name sweep", e && e.code); }
 
   try {
-    // Comments everywhere, not only under their own discussions. A collection
-    // group query would need an index nobody created, so the discussions are
-    // walked instead and each one's comments are read; comments are public, so
-    // this needs no extra access.
-    const posts = await getDocs(query(collection(db, "posts"), where("audience", "==", "everyone"), limit(500)));
-    for (const p of posts.docs) {
-      try {
-        const cs = await getDocs(query(collection(db, "posts", p.id, "comments"), limit(300)));
-        for (const d of cs.docs) {
-          const data = d.data();
-          if (data && data.authorId === uid) await scrub(d.ref, data);
-        }
-      } catch (e) { /* a discussion that cannot be read is skipped */ }
+    // The person's own comments, wherever they sit - including under someone
+    // else's circle post, which the public walk cannot reach. The rules allow a
+    // collection-group read only when the author being queried is the caller,
+    // so this finds their words without reopening comments to anyone else.
+    const mine = await getDocs(query(collectionGroup(db, "comments"), where("authorId", "==", uid), limit(300)));
+    for (const d of mine.docs) {
+      const data = d.data();
+      if (data && data.authorId === uid) await scrub(d.ref, data);
     }
   } catch (e) { console.warn("comments not reachable for the name sweep", e && e.code); }
 
