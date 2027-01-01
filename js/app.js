@@ -10,7 +10,7 @@ import {
   watchCommunities, watchCommunity, watchCommunityMembers, watchCommunityPosts,
   createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
   chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
-  watchChat, markChatReadTo, VOICE_COMMENT_BODY, isVoiceOnly,
+  watchChat, markChatReadTo, VOICE_COMMENT_BODY, isVoiceOnly, uidForHandle, VOICE_MSG_TEXT, isVoiceMsg,
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
   setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
@@ -18,7 +18,8 @@ import {
   sendVerification, refreshVerification,
   watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
   watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs,
-  deleteAccountData, deleteAuthAccount, reauthenticate
+  deleteAccountData, deleteAuthAccount, reauthenticate,
+  signInWithGoogle, finishGoogleRedirect
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion, translateText } from "./ai.js";
 import * as storage from "./storage.js";
@@ -92,6 +93,7 @@ const state = {
   soundOn: true, seenNotifs: new Set(), notifBase: false, lastUnreadMsgs: null,
   chatMeta: null, chatMetaUnsub: null, readMarked: {},
   commentVoice: null, feedFilter: "all", session: null, sessionMood: "any",
+  postType: "discussion", postAudience: "everyone", communityType: "all", msgVoice: null,
   calmShown: new Set(), calmShowAll: false,
   searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
   communities: [], communityId: null, community: null, communityPosts: [], communityMembers: [],
@@ -511,8 +513,12 @@ function renderCommunity() {
   if (!state.communityPosts.length) {
     box.append(el("div", "empty", "لسه مفيش نقاش في المجتمع ده."));
   } else {
-    const pinned = state.communityPosts.find((d) => d.id === c.pinnedPostId);
-    const ordered = pinned ? [pinned, ...state.communityPosts.filter((d) => d.id !== pinned.id)] : state.communityPosts;
+    const ct = state.communityType || "all";
+    document.querySelectorAll("#c-type-filters .ff-chip").forEach((b) => b.classList.toggle("on", b.dataset.ct === ct));
+    const inType = state.communityPosts.filter((d) => ct === "all" || (d.postType || "discussion") === ct);
+    if (!inType.length) box.append(el("div", "empty", "مفيش حاجة من النوع ده في المجتمع لسه."));
+    const pinned = inType.find((d) => d.id === c.pinnedPostId);
+    const ordered = pinned ? [pinned, ...inType.filter((d) => d.id !== pinned.id)] : inType;
     ordered.forEach((d) => {
       const card = el("div", "post-card");
       card.setAttribute("role", "button");
@@ -731,7 +737,15 @@ function renderChat() {
         img.addEventListener("click", () => storage.read(m.image).then((src) => { if (src) window.open(src, "_blank"); }));
         b.append(img);
       }
-      if (m.text) b.append(document.createTextNode(m.text));
+      if (m.text && !isVoiceMsg(m.text)) b.append(document.createTextNode(m.text));
+      if (m.voice && m.voice.url) {
+        const au = el("audio", "msg-voice");
+        au.controls = true;
+        au.preload = "metadata";
+        au.src = m.voice.url;
+        b.append(au);
+        b.append(el("div", "msg-len", "رسالة صوتية · " + (m.voice.secs || 0) + " ثانية"));
+      }
       const timeRow = el("div", "msg-time", timeAgo(m.createdAt));
       if (mine) {
         // One mark means sent. Two mean the other person had this chat open and
@@ -838,13 +852,80 @@ on("#msg-image", "change", async (e) => {
   }
 });
 
+/* ------------------ a voice note in a private message -------------------- */
+// The same recorder and the same preset as everywhere else. The message still
+// carries words (a marker) because the rules demand them, so the read receipt,
+// the chat list and the notification all behave as they do for typed text.
+let mvRecorder = null, mvChunks = [], mvStream = null, mvTimer = null, mvSecs = 0;
+
+function mvStatus(text, show = true) {
+  const box = $("#msg-voice-status");
+  if (!box) return;
+  box.hidden = !show;
+  box.textContent = text || "";
+}
+
+function mvReset() {
+  if (mvTimer) { clearInterval(mvTimer); mvTimer = null; }
+  if (mvStream) { try { mvStream.getTracks().forEach((t) => t.stop()); } catch {} mvStream = null; }
+  mvRecorder = null;
+  mvChunks = [];
+  const b = $("#msg-voice");
+  if (b) { b.classList.remove("rec"); b.setAttribute("aria-pressed", "false"); b.textContent = "🎙️"; }
+}
+
+async function mvStart() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) { mvStatus("الجهاز أو المتصفح ده مش بيسجّل صوت."); return; }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  mvStream = stream;
+  mvChunks = [];
+  mvSecs = 0;
+  mvRecorder = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "" });
+  mvRecorder.ondataavailable = (e) => { if (e.data && e.data.size) mvChunks.push(e.data); };
+  mvRecorder.onstop = async () => {
+    const blob = new Blob(mvChunks, { type: mvRecorder?.mimeType || "audio/webm" });
+    const secs = mvSecs;
+    const tooLong = secs > 60;
+    mvReset();
+    if (tooLong) { mvStatus("التسجيل كان " + secs + " ثانية، والحد دقيقة. اتمسح، سجّل تاني."); return; }
+    mvStatus("بنرفع التسجيل…");
+    try {
+      const out = await storage.putVoice(state.user.uid, blob, secs);
+      state.msgVoice = out;
+      mvStatus("التسجيل جاهز: " + secs + " ثانية. اضغط إرسال.");
+    } catch (ex) {
+      state.msgVoice = null;
+      mvStatus(ex?.message || "الرفع مامشيش.");
+    }
+  };
+  mvRecorder.start();
+  const b = $("#msg-voice");
+  if (b) { b.classList.add("rec"); b.setAttribute("aria-pressed", "true"); b.textContent = "■"; }
+  mvStatus("بنسجّل… ٠ ثانية من ٦٠");
+  mvTimer = setInterval(() => {
+    mvSecs += 1;
+    mvStatus("بنسجّل… " + mvSecs + " ثانية من ٦٠");
+    if (mvSecs >= 60 && mvRecorder && mvRecorder.state === "recording") mvRecorder.stop();
+  }, 1000);
+}
+
+on("#msg-voice", "click", async () => {
+  if (!state.user) { show("auth"); return; }
+  if (mvRecorder && mvRecorder.state === "recording") { mvRecorder.stop(); return; }
+  try { await mvStart(); }
+  catch (ex) { mvReset(); mvStatus("مفيش إذن للتسجيل من المتصفح."); }
+});
+
 on("#msg-form", "submit", async (e) => {
   e.preventDefault();
   const input = $("#msg-input");
   const text = input.value.trim();
-  if ((!text && !state.msgImage) || !state.chatId || !state.chatOther) return;
+  if ((!text && !state.msgImage && !state.msgVoice) || !state.chatId || !state.chatOther) return;
   input.value = "";
   $("#msg-submit").disabled = true;
+  const pickedVoice = state.msgVoice;
+  state.msgVoice = null;
+  mvStatus("", false);
   const picked = state.msgImage;
   state.msgImage = null;
   $("#msg-preview").hidden = true;
@@ -855,10 +936,11 @@ on("#msg-form", "submit", async (e) => {
     await sendMessage(state.chatId, state.chatOther, text, {
       [state.user.uid]: state.user.displayName || "مستخدم",
       [state.chatOther]: otherName(state.chatOther)
-    }, image);
+    }, image, pickedVoice);
     chatNotice("");
   } catch (ex) {
     input.value = text;
+    if (pickedVoice) { state.msgVoice = pickedVoice; mvStatus("التسجيل لسه جاهز. جرّب الإرسال تاني."); }
     // "Missing or insufficient permissions" is what the server says for a
     // blocked pair, and it is also what it says when something else is wrong.
     // Either way the person is told only that this message did not go through
@@ -1394,7 +1476,11 @@ function renderFeed() {
   const words = blockedWords();
   const calm = state.prefs && state.prefs.calm === true;
   const calmOpen = state.calmShowAll;
-  let pool = state.discussions.filter((d) => !d.hidden);
+  const meUid = state.user?.uid || null;
+  let pool = state.discussions.filter((d) => !d.hidden && audienceAllows(d, meUid));
+  const noAi = state.prefs && state.prefs.noAi === true;
+  const byAi = (!noAi || state.calmShowAll) ? [] : pool.filter((d) => d.ai === true);
+  pool = pool.filter((d) => !byAi.includes(d));
   if (state.session && state.session.ids) {
     // A session is a list with an end, so it is not filtered or re-sorted under
     // the person while they read it.
@@ -1442,6 +1528,9 @@ function renderFeed() {
     const meta = el("div", "post-meta");
     meta.append(postLikeButton(d));
     if (d.kind === "poll") meta.append(el("span", "comm-chip", "استطلاع"));
+    if (d.postType && d.postType !== "discussion") meta.append(el("span", "comm-chip", POST_TYPES[d.postType] || d.postType));
+    if (d.audience && d.audience !== "everyone") meta.append(el("span", "comm-chip", "🔒 " + (d.audience.label || "دايرة")));
+    if (d.ai === true) meta.append(el("span", "comm-chip", "ذكاء اصطناعي"));
     if (d.dailyKey) meta.append(el("span", "comm-chip", "سؤال النهارده"));
     if (!state.signedOut) meta.append(bookmarkButton(d));
     meta.append(el("span", null, "·"));
@@ -1456,6 +1545,14 @@ function renderFeed() {
     const note = el("div", "hidden-note", `اتخفى ${byWords.length} نقاش لأن فيه كلمة من قائمتك. القائمة في الإعدادات، وتقدر تشيل الكلمة من هناك.`);
     list.append(note);
   }
+  if (byAi.length) {
+    const note = el("div", "hidden-note", `اتخفى ${byAi.length} نقاش لأن صاحبه علّم عليه إنه مكتوب بذكاء اصطناعي. ده مش كشف آلي: الإشارة الوحيدة هي اللي الكاتب بيقولها بنفسه.`);
+    const b = el("button", "btn ghost", "اظهر الكل");
+    b.type = "button";
+    b.addEventListener("click", () => { state.calmShowAll = true; renderFeed(); });
+    note.append(b);
+    list.append(note);
+  }
   if (byCalm.length) {
     const note = el("div", "hidden-note", `اتخفى ${byCalm.length} نقاش بفلتر الكلام الجارح. الفلتر بيمسك كلمات من قائمة معروفة، مش فاهم للمعنى.`);
     const b = el("button", "btn ghost", "اظهر الكل");
@@ -1466,8 +1563,46 @@ function renderFeed() {
   }
 }
 
+const POST_TYPES = { discussion: "نقاش", question: "سؤال", sell: "بيع وشراء", files: "ملفات" };
+const CIRCLE_LABELS = { family: "العائلة", close: "أقرب الأصدقاء", work: "الشغل" };
+
+function drawTypeChips() {
+  document.querySelectorAll("#new-type-row .ff-chip").forEach((b) => {
+    b.classList.toggle("on", b.dataset.type === (state.postType || "discussion"));
+  });
+}
+
+on("#new-type-row", "click", (e) => {
+  const b = e.target.closest(".ff-chip");
+  if (!b) return;
+  state.postType = b.dataset.type || "discussion";
+  drawTypeChips();
+});
+
+// Who a post is for is decided at the moment it is written, from the poster's
+// own lists. The lists are theirs; the post carries the ids so a reader can
+// tell whether it is for them without reading anyone's settings.
+function circleIds(circle) {
+  const circles = (state.prefs && state.prefs.circles) || {};
+  const ids = circles[circle];
+  return Array.isArray(ids) ? ids : [];
+}
+
+function audienceAllows(d, me) {
+  const a = d && d.audience;
+  if (!a || a === "everyone") return true;
+  if (!me) return false;
+  if (d.authorId === me) return true;
+  return Array.isArray(a.ids) && a.ids.includes(me);
+}
+
 function openComposer(communityId, prefill = null) {
   $("#new-form").reset();
+  state.postType = "discussion";
+  state.postAudience = "everyone";
+  drawTypeChips();
+  if ($("#new-audience")) $("#new-audience").value = "everyone";
+  if ($("#new-ai")) $("#new-ai").checked = false;
   state.pollMode = false;
   state.voice = null;
   state.dailyKey = null;
@@ -1522,12 +1657,26 @@ on("#new-form", "submit", async (e) => {
   }
   $("#new-submit").disabled = true;
   try {
+    const circle = ($("#new-audience") && $("#new-audience").value) || "everyone";
+    let audience = "everyone";
+    if (circle !== "everyone") {
+      const ids = circleIds(circle);
+      if (!ids.length) {
+        toast("قايمة " + (CIRCLE_LABELS[circle] || circle) + " فاضية. ضيف ناس ليها من الإعدادات الأول.");
+        $("#new-submit").disabled = false;
+        return;
+      }
+      audience = { circle, label: CIRCLE_LABELS[circle] || circle, ids };
+    }
     const id = await createDiscussion({
       title, body, communityId: state.postCommunity,
       kind: state.pollMode ? "poll" : "discussion", poll,
       video: videoId ? { id: videoId, url: videoRaw } : null,
       voice: state.voice || null,
-      dailyKey: state.dailyKey || null
+      dailyKey: state.dailyKey || null,
+      postType: state.postType || "discussion",
+      audience,
+      ai: Boolean($("#new-ai") && $("#new-ai").checked)
     });
     $("#new-modal").hidden = true;
     openPost(id);
@@ -2104,6 +2253,36 @@ on("#reply-cancel", "click", () => {
   $("#reply-chip").hidden = true;
 });
 on("#visitor-login", "click", () => show("auth"));
+
+// Google sign-in. The popup is for a desktop; a phone gets the redirect, and the
+// return from that redirect is finished at boot so it can never land half done.
+on("#auth-google", "click", async () => {
+  const btn = $("#auth-google");
+  const note = $("#auth-google-note");
+  const say = (t) => { if (note) { note.hidden = !t; note.textContent = t || ""; } };
+  btn.disabled = true;
+  say("بنفتح جوجل…");
+  try {
+    const out = await signInWithGoogle();
+    if (out && out.redirected) { say("بنكمّل مع جوجل…"); return; }
+    say("");
+  } catch (ex) {
+    const code = ex?.code || "";
+    const msg =
+      code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request"
+        ? "قفلت نافذة جوجل قبل ما تخلص. جرّب تاني."
+        : code === "auth/account-exists-with-different-credential"
+          ? "الإيميل ده عليه حساب بكلمة سر. سجّل دخولك بالإيميل والباسورد تحت، أو استخدم إيميل تاني مع جوجل."
+          : code === "auth/network-request-failed"
+            ? "الشبكة وقعت في النص. جرّب تاني."
+            : code === "auth/unauthorized-domain"
+              ? "الدومين ده مش مسموح في إعدادات جوجل، فجوجل رفض."
+              : "جوجل مارجعش بحساب. " + (ex?.message && !/permission/i.test(ex.message) ? ex.message : "جرّب تاني.");
+    say(msg);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 /* ------------------ a voice note instead of words ----------------------- */
 // Same recorder and same Cloudinary preset as a discussion's voice note, kept
@@ -2841,6 +3020,13 @@ on("#feed-filters", "click", (e) => {
   renderFeed();
 });
 
+on("#c-type-filters", "click", (e) => {
+  const b = e.target.closest(".ff-chip");
+  if (!b) return;
+  state.communityType = b.dataset.ct || "all";
+  renderCommunity();
+});
+
 /* ------------------- a session that has an end --------------------------- */
 // He asked for a list that finishes instead of a feed that never does. The
 // person says how long and what they are after; the app builds a short list,
@@ -2926,6 +3112,14 @@ setTimeout(hideSplash, 700);
 // have already recorded those, so returning is silent.
 initSound();
 loadDaily();
+
+// A Google redirect lands back here with the credential waiting. It is read once,
+// and a failure is shown on the sign-in screen rather than swallowed.
+finishGoogleRedirect().catch((ex) => {
+  const note = $("#auth-google-note");
+  if (note) { note.hidden = false; note.textContent = "جوجل رجع من غير ما يكمّل الدخول. جرّب تاني."; }
+  console.warn("google redirect:", ex && ex.code);
+});
 
 // The worker is registered on every load so a phone that already allowed
 // notifications keeps receiving them. Registering it does nothing else: it
@@ -3444,6 +3638,74 @@ function renderSettings() {
     if (!p) { pushRowEl.remove(); return; }
     fillPushRow(pushRowEl, p);
   });
+
+  // Trust circles are three lists the person keeps. They decide who a post is
+  // for at the moment it is written; the post carries the ids, so nobody has to
+  // read anyone's settings to know whether it is for them.
+  const circles = (p.circles && typeof p.circles === "object") ? p.circles : {};
+  const cHead = el("div", "set-row");
+  const cLeft = el("div", null);
+  cLeft.append(el("div", "lbl", "دوائر الثقة"));
+  cLeft.append(el("div", "hint", "قوايم بتاعتك انت: العائلة، أقرب الأصدقاء، الشغل. لما تنشر تقدر تختار دايرة، والنقاش يبان للي فيها بس. القايمة بتتخزن في إعداداتك، ومش بتتبعت لحد."));
+  const cWrap = el("div", null);
+  ["family", "close", "work"].forEach((key) => {
+    const ids = Array.isArray(circles[key]) ? circles[key].slice() : [];
+    const rowBox = el("div", null);
+    rowBox.style.marginTop = "10px";
+    rowBox.append(el("div", "lbl", CIRCLE_LABELS[key]));
+    const inp = el("input");
+    inp.placeholder = "@اسم_المستخدم";
+    inp.setAttribute("dir", "ltr");
+    inp.id = "circle-input-" + key;
+    const add = el("button", "btn ghost", "أضف");
+    add.type = "button";
+    add.id = "circle-add-" + key;
+    const list = el("div", "session-row");
+    list.style.marginTop = "6px";
+    const draw = () => {
+      list.innerHTML = "";
+      if (!ids.length) { list.append(el("span", "hint", "فاضية.")); return; }
+      ids.forEach((id, i) => {
+        const nm = (state.users[id] && state.users[id].displayName) || id.slice(0, 6);
+        const chip = el("button", "ff-chip", nm + " ×");
+        chip.type = "button";
+        chip.addEventListener("click", () => {
+          ids.splice(i, 1);
+          save({ circles: { ...(state.prefs.circles || {}), [key]: ids.slice() } });
+          draw();
+        });
+        list.append(chip);
+      });
+    };
+    add.addEventListener("click", async () => {
+      const h = inp.value.trim();
+      if (!h) return;
+      add.disabled = true;
+      try {
+        const uid = await uidForHandle(h);
+        if (!uid) { toast("مفيش حد بالاسم ده."); return; }
+        if (uid === state.user.uid) { toast("انت مش محتاج تضيف نفسك."); return; }
+        if (!ids.includes(uid)) ids.push(uid);
+        inp.value = "";
+        save({ circles: { ...(state.prefs.circles || {}), [key]: ids.slice() } });
+        draw();
+      } catch (ex) { toast(ex?.message || "مش عارف أضيف"); }
+      finally { add.disabled = false; }
+    });
+    rowBox.append(inp, add, list);
+    cWrap.append(rowBox);
+    draw();
+  });
+  cLeft.append(cWrap);
+  cHead.append(cLeft);
+  box.append(cHead);
+
+  const aiSel = el("select");
+  [["0", "مقفول"], ["1", "شغال"]].forEach(([v, t]) => { const o = el("option", null, t); o.value = v; aiSel.append(o); });
+  aiSel.id = "noai-select";
+  aiSel.value = p.noAi === true ? "1" : "0";
+  aiSel.addEventListener("change", () => { save({ noAi: aiSel.value === "1" }); state.calmShowAll = false; renderFeed(); });
+  row("فلتر الذكاء الاصطناعي", "بيخفي النقاشات اللي كاتبها علّم عليها بنفسه إنها مكتوبة بذكاء اصطناعي. مفيش كشف آلي هنا: مفيش طريقة نعرف بيها من غير ما الكاتب يقول، والفلتر بيقول ده بصراحة.", aiSel);
 
   // The word list lives in the person's own settings document, so it is theirs
   // alone: nobody else reads it and it hides nothing for anyone else.

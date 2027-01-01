@@ -13,7 +13,8 @@ import {
   getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
   signInWithEmailAndPassword, signOut, updateProfile,
   sendEmailVerification, reload, deleteUser,
-  reauthenticateWithCredential, EmailAuthProvider
+  reauthenticateWithCredential, EmailAuthProvider,
+  GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   getFirestore, collection, doc, setDoc, onSnapshot, query, orderBy, limit,
@@ -28,6 +29,68 @@ export const db = getFirestore(app);
 
 /* ------------------------------- identity ------------------------------- */
 export function watchAuth(cb) { return onAuthStateChanged(auth, cb); }
+
+/* ------------------------------ with Google -----------------------------
+// A phone blocks popups often, so a phone gets the redirect flow and a desktop
+// gets the popup. The redirect return is finished explicitly, because landing
+// back on the page with nothing done is worse than not having the button.
+*/
+function isPhone() {
+  try { return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || ""); }
+  catch (e) { return false; }
+}
+
+// A first-time Google user has no profile document, and the rest of the app
+// assumes one exists. This makes it the same way the email path does: a name
+// from the account, then a handle nobody else holds.
+async function ensureGoogleProfile(user) {
+  const ref = doc(db, "users", user.uid);
+  const snap = await getDoc(ref);
+  if (snap.exists()) return;
+  const name = (user.displayName || (user.email || "عضو").split("@")[0] || "عضو").slice(0, 60);
+  await setDoc(ref, { displayName: name, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+  const base = String(user.email || "").split("@")[0].toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 15);
+  const stem = base.length >= 3 ? base : (base + "1234").slice(0, 6);
+  for (let i = 0; i < 4; i++) {
+    const tryH = i === 0 ? stem : (stem.slice(0, 11) + Math.floor(1000 + Math.random() * 9000));
+    try {
+      await claimUsername(tryH);
+      await updateProfileFields(user.uid, { username: tryH });
+      return;
+    } catch (e) {
+      if (e && e.code !== "username-taken") return;
+    }
+  }
+}
+
+export async function signInWithGoogle() {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  if (isPhone()) {
+    await signInWithRedirect(auth, provider);
+    return { redirected: true };
+  }
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    await ensureGoogleProfile(cred.user);
+    return { redirected: false, user: cred.user };
+  } catch (e) {
+    // A blocked popup is not a failure: the redirect is the fallback, and it is
+    // only used when the browser refuses the popup, not when the person closed it.
+    if (e && (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment")) {
+      await signInWithRedirect(auth, provider);
+      return { redirected: true };
+    }
+    throw e;
+  }
+}
+
+export async function finishGoogleRedirect() {
+  const cred = await getRedirectResult(auth);
+  if (!cred || !cred.user) return null;
+  await ensureGoogleProfile(cred.user);
+  return cred.user;
+}
 
 export async function signUp(email, password, displayName) {
   const cred = await createUserWithEmailAndPassword(auth, email, password);
@@ -74,7 +137,7 @@ export function watchDiscussions(cb) {
   );
 }
 
-export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null, video = null, voice = null, dailyKey = null }) {
+export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null, video = null, voice = null, dailyKey = null, postType = "discussion", audience = "everyone", ai = false }) {
   const u = auth.currentUser;
   const ref = doc(collection(db, "posts"));
   const batch = writeBatch(db);
@@ -94,6 +157,12 @@ export async function createDiscussion({ title, body, communityId, kind = "discu
     ...(poll && poll.length ? { poll: { options: poll } } : {}),
     ...(video && video.id ? { video: { id: video.id, url: video.url } } : {}),
     ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {}),
+    // The type is what a community can be sorted by, and the audience is who
+    // the poster says this is for. Neither is checked by the rules beyond the
+    // shape, so the client keeps them honest.
+    postType: postType || "discussion",
+    audience: audience || "everyone",
+    ...(ai === true ? { ai: true } : {}),
     // Which day's question this discussion answers, when it came from the card
     // on the feed. Absent on every other discussion.
     ...(dailyKey ? { dailyKey } : {})
@@ -221,11 +290,21 @@ export function watchMessages(cid, cb) {
 
 let lastSentAt = 0;
 
-export async function sendMessage(cid, otherUid, text, names, image) {
+export const VOICE_MSG_TEXT = "🎙️ رسالة صوتية";
+export function isVoiceMsg(text) {
+  return String(text || "").trim() === VOICE_MSG_TEXT;
+}
+
+export async function sendMessage(cid, otherUid, text, names, image, voice = null) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const clean = String(text || "").trim().slice(0, 2000);
-  if (!clean && !image) return;
+  if (!clean && !image && !voice) return;
+  // A voice message keeps the words the rules require, as a marker, so nothing
+  // is loosened at the rules layer and the chat's own bookkeeping (last text,
+  // notification, sorting, read receipt) works exactly as it does for a typed
+  // message. The marker is never shown in the thread: the player is.
+  const shown = clean || (voice ? VOICE_MSG_TEXT : "");
   // One message a second, checked here so the person gets a sentence instead of
   // a permission error, and again in the rules so a script cannot skip it.
   const now = Date.now();
@@ -238,7 +317,8 @@ export async function sendMessage(cid, otherUid, text, names, image) {
   const batch = writeBatch(db);
   batch.set(doc(db, "rate", u.uid), { lastMessage: serverTimestamp() }, { merge: true });
   batch.set(doc(collection(db, "chats", cid, "messages")), {
-    senderId: u.uid, text: clean, createdAt: serverTimestamp(), image: image || null
+    senderId: u.uid, text: shown, createdAt: serverTimestamp(), image: image || null,
+    ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {})
   });
   // The chat document is created by the first message, so an empty conversation
   // never exists and costs nothing.
@@ -251,7 +331,7 @@ export async function sendMessage(cid, otherUid, text, names, image) {
     // block. Sorting here keeps the array identical for both sides.
     members: [u.uid, otherUid].sort(),
     names: names || {},
-    lastText: clean ? clean.slice(0, 120) : "📷 صورة",
+    lastText: clean ? clean.slice(0, 120) : (voice ? VOICE_MSG_TEXT : "📷 صورة"),
     lastAt: serverTimestamp(),
     lastSender: u.uid,
     unread: { [otherUid]: increment(1) }
@@ -493,6 +573,15 @@ export async function releaseUsername(handle) {
   const ref = doc(db, "usernames", handle);
   const snap = await getDoc(ref);
   if (snap.exists() && snap.data().uid === u.uid) await deleteDoc(ref);
+}
+
+// Who owns a handle, for a person filling their own circles. The claim document
+// is public because a handle has to be checkable before it is taken.
+export async function uidForHandle(handle) {
+  const h = String(handle || "").trim().toLowerCase().replace(/^@/, "");
+  if (!h) return null;
+  const snap = await getDoc(doc(db, "usernames", h));
+  return snap.exists() ? snap.data().uid : null;
 }
 
 export function watchMedia(uid, kind, cb) {

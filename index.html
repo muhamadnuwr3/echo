@@ -539,6 +539,7 @@
   .tr-box .t{font-size:14.5px;line-height:1.85;white-space:pre-wrap}
   /* a voice note on a comment, and the filter chips above the feed */
   .mic-btn{padding:8px 10px;font-size:15px;line-height:1}
+  .auth-or{text-align:center;font-size:12px;color:var(--muted-2);margin:2px 0 8px}
   .mic-btn.rec{background:#e14b4b;color:#fff}
   .voice-note{font-size:12px;color:var(--muted-2);padding:4px 2px}
   .feed-filters{display:flex;gap:8px;overflow-x:auto;padding:2px 0 10px;scrollbar-width:none}
@@ -547,6 +548,8 @@
     border-radius:999px;padding:7px 13px;font:inherit;font-size:12.5px}
   .ff-chip.on{background:var(--grad);color:var(--accent-ink);border-color:transparent}
   .c-voice{width:100%;margin-top:6px}
+  .msg-voice{width:100%;margin:4px 0 2px}
+  .msg-len{font-size:11px;color:var(--muted-2)}
   .hidden-note{background:var(--surface-2);border:1px dashed var(--line);border-radius:14px;padding:10px 12px;
     font-size:12.5px;color:var(--muted-2);margin:10px 0}
   .hidden-note button{margin-top:6px;display:block}
@@ -685,6 +688,9 @@
     <div class="auth-card">
       <h1>إيكو</h1>
       <p>أول ميزة في WASLA: انشر نقاش، خلي الناس تتكلم، وخلي الذكاء الاصطناعي يلخص ويجمّع ويوضح مين قال إيه.</p>
+      <button class="btn ghost" id="auth-google" type="button" style="width:100%;margin-bottom:10px">كمّل بجوجل</button>
+      <div class="voice-note" id="auth-google-note" hidden></div>
+      <div class="auth-or">أو بالإيميل</div>
       <form id="auth-form">
         <input type="hidden" id="auth-mode" value="in" />
         <div id="auth-name-row" hidden>
@@ -826,6 +832,13 @@
     <div class="section-title">الأعضاء <span id="c-members-count"></span></div>
     <div class="c-members" id="c-members"></div>
     <div class="section-title">نقاشات المجتمع</div>
+    <div class="feed-filters" id="c-type-filters">
+      <button class="ff-chip on" type="button" data-ct="all">الكل</button>
+      <button class="ff-chip" type="button" data-ct="question">أسئلة</button>
+      <button class="ff-chip" type="button" data-ct="discussion">نقاشات</button>
+      <button class="ff-chip" type="button" data-ct="sell">بيع وشراء</button>
+      <button class="ff-chip" type="button" data-ct="files">ملفات</button>
+    </div>
     <div id="c-posts"></div>
   </main>
 </section>
@@ -858,9 +871,11 @@
       <form id="msg-form">
         <label class="msg-attach" for="msg-image" aria-label="ابعت صورة">📷</label>
         <input id="msg-image" type="file" accept="image/*" hidden />
+        <button class="btn ghost mic-btn" id="msg-voice" type="button" aria-pressed="false" aria-label="سجّل رسالة صوتية">🎙️</button>
         <textarea id="msg-input" placeholder="اكتب رسالة…" rows="1" maxlength="2000"></textarea>
         <button class="btn" id="msg-submit" type="submit">إرسال</button>
       </form>
+      <div class="voice-note" id="msg-voice-status" hidden></div>
     </div>
   </main>
 </section>
@@ -1074,6 +1089,24 @@
       <label for="new-video">رابط يوتيوب (اختياري)</label>
       <input id="new-video" type="text" inputmode="url" placeholder="https://youtu.be/…" />
       <div class="poll-note" id="new-video-note">الفيديو بيتعرض من يوتيوب نفسه، فمفيش استضافة ولا تكلفة.</div>
+      <div class="poll-note" style="margin-top:10px">نوع النقاش</div>
+      <div class="session-row" id="new-type-row">
+        <button class="ff-chip on" type="button" data-type="discussion">نقاش</button>
+        <button class="ff-chip" type="button" data-type="question">سؤال</button>
+        <button class="ff-chip" type="button" data-type="sell">بيع وشراء</button>
+        <button class="ff-chip" type="button" data-type="files">ملفات</button>
+      </div>
+      <label for="new-audience">مين يشوفه؟</label>
+      <select id="new-audience">
+        <option value="everyone">الكل</option>
+        <option value="family">العائلة</option>
+        <option value="close">أقرب الأصدقاء</option>
+        <option value="work">الشغل</option>
+      </select>
+      <div class="poll-note">الدوائر من قوائمك في الإعدادات، ومين فيها انت اللي بتحدده.</div>
+      <label class="ack-row" for="new-ai" style="margin-top:8px">
+        <input type="checkbox" id="new-ai" /> الكلام ده مكتوب بالذكاء الاصطناعي
+      </label>
       <label for="new-body">تفاصيل (اختياري)</label>
       <textarea id="new-body" maxlength="5000" rows="3" placeholder="اشرح فكرتك في سطرين…"></textarea>
       <div class="poll-toggle">
