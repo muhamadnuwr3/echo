@@ -328,7 +328,7 @@ export function isVoiceMsg(text) {
   return String(text || "").trim() === VOICE_MSG_TEXT;
 }
 
-export async function sendMessage(cid, otherUid, text, names, image, voice = null) {
+export async function sendMessage(cid, otherUid, text, names, image, voice = null, replyTo = null) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const clean = String(text || "").trim().slice(0, 2000);
@@ -351,7 +351,13 @@ export async function sendMessage(cid, otherUid, text, names, image, voice = nul
   batch.set(doc(db, "rate", u.uid), { lastMessage: serverTimestamp() }, { merge: true });
   batch.set(doc(collection(db, "chats", cid, "messages")), {
     senderId: u.uid, text: shown, createdAt: serverTimestamp(), image: image || null,
-    ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {})
+    ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {}),
+    // The reply keeps a short copy of what it answers, so the quote still reads
+    // after the original is deleted. The id is kept too, so the thread can say
+    // when the original is gone instead of pretending it is still there.
+    ...(replyTo && replyTo.id
+      ? { replyTo: { id: String(replyTo.id), preview: String(replyTo.preview || "").slice(0, 120), from: String(replyTo.from || "").slice(0, 60) } }
+      : {})
   });
   // The chat document is created by the first message, so an empty conversation
   // never exists and costs nothing.
