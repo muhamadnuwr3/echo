@@ -128,13 +128,42 @@ export async function setAuthName(name) {
 }
 
 /* ----------------------------- discussions ------------------------------ */
+// The feed is two reads now, because a circle post is not readable by everyone
+// and one query cannot prove both. Public posts come from one listener, the
+// circle posts that name me come from another, and the two are merged and
+// ordered here so the rest of the app sees one list, newest first.
 export function watchDiscussions(cb) {
-  const q = query(collection(db, "posts"), orderBy("lastActivityAt", "desc"), limit(50));
-  return onSnapshot(
-    q,
-    (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() })), null),
-    (err) => cb([], err)
-  );
+  const u = auth.currentUser;
+  const rows = new Map();
+  let err = null;
+  let ready = 0;
+  const emit = () => {
+    const list = [...rows.values()].sort(
+      (a, b) => (b.lastActivityAt?.toMillis?.() || 0) - (a.lastActivityAt?.toMillis?.() || 0)
+    );
+    cb(list, err);
+  };
+  const take = (snap) => {
+    snap.docChanges().forEach((ch) => {
+      if (ch.type === "removed") rows.delete(ch.doc.id);
+      else rows.set(ch.doc.id, { id: ch.doc.id, ...ch.doc.data() });
+    });
+    emit();
+  };
+  const unsubs = [];
+  unsubs.push(onSnapshot(
+    query(collection(db, "posts"), where("audience", "==", "everyone"), limit(200)),
+    take,
+    (e) => { err = e; emit(); }
+  ));
+  if (u) {
+    unsubs.push(onSnapshot(
+      query(collection(db, "posts"), where("audience.ids", "array-contains", u.uid), limit(100)),
+      take,
+      (e) => { err = e; emit(); }
+    ));
+  }
+  return () => unsubs.forEach((f) => { try { f(); } catch {} });
 }
 
 export async function createDiscussion({ title, body, communityId, kind = "discussion", poll = null, video = null, voice = null, dailyKey = null, postType = "discussion", audience = "everyone", ai = false }) {
@@ -451,9 +480,12 @@ export function watchCommunityMembers(id, cb) {
 // One equality filter and no orderBy, so there is no composite index to create;
 // at most 50 discussions come back and the newest activity is sorted in memory.
 export function watchCommunityPosts(id, cb) {
-  const q = query(collection(db, "posts"), where("communityId", "==", id), limit(50));
+  // Read the posts this person is allowed to read, then keep the ones in this
+  // community. Filtering on communityId at the server would ask for posts the
+  // rules may refuse, and a query that cannot be proven is refused whole.
+  const q = query(collection(db, "posts"), where("audience", "==", "everyone"), limit(200));
   return onSnapshot(q, (snap) => {
-    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((d) => d.communityId === id);
     const ms = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : 0);
     rows.sort((x, y) => ms(y.lastActivityAt) - ms(x.lastActivityAt));
     cb(rows);
@@ -624,9 +656,13 @@ export async function setFollow(targetId, on) {
 }
 
 export function watchUserPosts(uid, cb) {
-  const q = query(collection(db, "posts"), where("authorId", "==", uid), limit(50));
+  // Public posts only: a query that also asked for someone's circle posts could
+  // not be proven against the rules for a reader who is not in them, and would
+  // be refused outright. Circle posts are shown in the feed to the people they
+  // are for, not on a public profile.
+  const q = query(collection(db, "posts"), where("audience", "==", "everyone"), limit(200));
   return onSnapshot(q, (snap) => {
-    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((d) => d.authorId === uid);
     rows.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
     cb(rows);
   });
@@ -1114,7 +1150,7 @@ export async function deleteAccountData(uid, handle) {
     // group query would need an index nobody created, so the discussions are
     // walked instead and each one's comments are read; comments are public, so
     // this needs no extra access.
-    const posts = await getDocs(query(collection(db, "posts"), limit(500)));
+    const posts = await getDocs(query(collection(db, "posts"), where("audience", "==", "everyone"), limit(500)));
     for (const p of posts.docs) {
       try {
         const cs = await getDocs(query(collection(db, "posts", p.id, "comments"), limit(300)));
@@ -1154,7 +1190,7 @@ export async function deleteAccountData(uid, handle) {
   // A vote lives under the discussion it was cast in, so every discussion has
   // to be visited. Reading the list is public, so this needs no extra access.
   try {
-    const posts = await getDocs(query(collection(db, "posts"), limit(500)));
+    const posts = await getDocs(query(collection(db, "posts"), where("audience", "==", "everyone"), limit(500)));
     for (const p of posts.docs) await nuke("vote", doc(db, "posts", p.id, "votes", uid));
   } catch (e) { /* nothing readable */ }
 
