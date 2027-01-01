@@ -127,7 +127,16 @@ export function watchComments(postId, cb) {
   );
 }
 
-export async function addComment(postId, { body, parentId = null, rootId = null }) {
+// A comment can be a voice note. The rules still demand words, so a voice-only
+// comment carries a short marker as its body: nothing is loosened at the rules
+// layer, and everything that already shows a comment's text (notifications, the
+// summary source list, search) keeps working instead of showing a blank line.
+export const VOICE_COMMENT_BODY = "🎙️ تعليق صوتي";
+export function isVoiceOnly(body) {
+  return String(body || "").trim() === VOICE_COMMENT_BODY;
+}
+
+export async function addComment(postId, { body, parentId = null, rootId = null, voice = null }) {
   const u = auth.currentUser;
   const postRef = doc(db, "posts", postId);
   const cRef = doc(collection(db, "posts", postId, "comments"));
@@ -139,7 +148,10 @@ export async function addComment(postId, { body, parentId = null, rootId = null 
     tx.set(cRef, {
       authorId: u.uid,
       authorName: u.displayName || "مستخدم",
-      body: body.trim(),
+      body: body.trim() || (voice && voice.url ? VOICE_COMMENT_BODY : ""),
+      ...(voice && voice.url
+        ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } }
+        : {}),
       parentId,
       rootId,
       likedBy: [],
