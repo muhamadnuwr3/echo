@@ -200,6 +200,28 @@ export async function createDiscussion({ title, body, communityId, kind = "discu
   return ref.id;
 }
 
+/* ---------------------- following one discussion ------------------------ */
+// The list lives per discussion and per person. It is readable by anyone signed
+// in because the person who writes a comment is the one who sends the
+// notification, and they cannot notify a list they cannot read.
+export function setPostFollow(postId, uid, on) {
+  const ref = doc(db, "postFollows", postId, "people", uid);
+  return on ? setDoc(ref, { uid, at: serverTimestamp() }) : deleteDoc(ref);
+}
+
+export function watchPostFollow(postId, uid, cb) {
+  if (!uid) { cb(false); return () => {}; }
+  return onSnapshot(doc(db, "postFollows", postId, "people", uid),
+    (s) => cb(s.exists()), () => cb(false));
+}
+
+export async function postFollowers(postId, limitN = 20) {
+  try {
+    const snap = await getDocs(query(collection(db, "postFollows", postId, "people"), limit(limitN)));
+    return snap.docs.map((d) => d.id);
+  } catch (e) { return []; }
+}
+
 export function watchPost(postId, cb, onError) {
   return onSnapshot(
     doc(db, "posts", postId),
@@ -328,7 +350,7 @@ export function isVoiceMsg(text) {
   return String(text || "").trim() === VOICE_MSG_TEXT;
 }
 
-export async function sendMessage(cid, otherUid, text, names, image, voice = null) {
+export async function sendMessage(cid, otherUid, text, names, image, voice = null, replyTo = null) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const clean = String(text || "").trim().slice(0, 2000);
@@ -351,7 +373,13 @@ export async function sendMessage(cid, otherUid, text, names, image, voice = nul
   batch.set(doc(db, "rate", u.uid), { lastMessage: serverTimestamp() }, { merge: true });
   batch.set(doc(collection(db, "chats", cid, "messages")), {
     senderId: u.uid, text: shown, createdAt: serverTimestamp(), image: image || null,
-    ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {})
+    ...(voice && voice.url ? { voice: { url: voice.url, secs: Number(voice.secs) || 0, path: voice.path || "" } } : {}),
+    // The reply keeps a short copy of what it answers, so the quote still reads
+    // after the original is deleted. The id is kept too, so the thread can say
+    // when the original is gone instead of pretending it is still there.
+    ...(replyTo && replyTo.id
+      ? { replyTo: { id: String(replyTo.id), preview: String(replyTo.preview || "").slice(0, 120), from: String(replyTo.from || "").slice(0, 60) } }
+      : {})
   });
   // The chat document is created by the first message, so an empty conversation
   // never exists and costs nothing.
