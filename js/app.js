@@ -1717,6 +1717,20 @@ function openPost(postId) {
   $("#visitor-note").hidden = !state.signedOut;
 
   state.postLoaded = false;
+  // Two different answers, two different sentences. A discussion that is gone
+  // says so; a discussion this person may not open says only that it cannot be
+  // opened, which is all they are entitled to know.
+  const refused = () => {
+    state.post = null;
+    state.postLoaded = true;
+    $("#post-title").textContent = "النقاش ده مش متاح";
+    $("#post-body").textContent = "مش قادر أفتح النقاش ده من الحساب اللي انت داخل بيه.";
+    $("#post-stats").innerHTML = "";
+    $("#summary-panel").innerHTML = "";
+    $("#comments-list").innerHTML = "";
+    $("#composer").hidden = true;
+    $("#visitor-note").hidden = true;
+  };
   state.unsubs.push(watchPost(postId, (p) => {
     state.post = p;
     state.postLoaded = true;
@@ -1736,7 +1750,7 @@ function openPost(postId) {
     renderOwnerBar();
     renderSummary();
     scheduleRefresh();
-  }));
+  }, refused));
   state.unsubs.push(watchComments(postId, (cs) => {
     state.comments = cs;
     renderStats();
