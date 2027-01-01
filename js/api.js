@@ -222,6 +222,56 @@ export async function postFollowers(postId, limitN = 20) {
   } catch (e) { return []; }
 }
 
+// How many documents a collection holds, for the owner's numbers. A count is
+// read, not guessed: if the collection cannot be read, the answer is null and
+// the screen says so instead of showing a zero that means nothing.
+export async function countCollection(name, limitN = 500) {
+  try {
+    const snap = await getDocs(query(collection(db, name), limit(limitN)));
+    return { n: snap.size, capped: snap.size >= limitN };
+  } catch (e) {
+    return { n: null, error: (e && e.code) || "denied" };
+  }
+}
+
+/* ------------------------------ time capsule ---------------------------- */
+// A capsule is written now and opens on a date. The date is enforced by the
+// rules against the server's clock, so nothing can read it early, including the
+// person who wrote it from another device signed in as someone else.
+export async function createCapsule({ title, body, publishAt }) {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const when = publishAt instanceof Date ? publishAt : new Date(publishAt);
+  if (!(when instanceof Date) || isNaN(when.getTime())) throw new Error("اختار تاريخ صحيح.");
+  if (when.getTime() <= Date.now()) throw new Error("التاريخ لازم يكون في المستقبل.");
+  const ref = doc(collection(db, "capsules"));
+  await setDoc(ref, {
+    authorId: u.uid,
+    authorName: u.displayName || "مستخدم",
+    title: String(title || "").slice(0, 200),
+    body: String(body || "").slice(0, 5000),
+    publishAt: Timestamp.fromDate(when),
+    createdAt: serverTimestamp()
+  });
+  return ref.id;
+}
+
+// Only my own capsules can be listed, because only that query can be proven
+// against the rules. A capsule becomes readable by others at its date, by link.
+export function watchMyCapsules(uid, cb) {
+  const q = query(collection(db, "capsules"), where("authorId", "==", uid), limit(50));
+  return onSnapshot(q, (snap) => {
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    rows.sort((a, b) => (b.publishAt?.toMillis?.() || 0) - (a.publishAt?.toMillis?.() || 0));
+    cb(rows);
+  }, () => cb([]));
+}
+
+export async function getCapsule(id) {
+  const snap = await getDoc(doc(db, "capsules", id));
+  return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+}
+
 export function watchPost(postId, cb, onError) {
   return onSnapshot(
     doc(db, "posts", postId),
@@ -639,6 +689,17 @@ export async function releaseUsername(handle) {
   if (snap.exists() && snap.data().uid === u.uid) await deleteDoc(ref);
 }
 
+// Every handle that exists, read once and kept for the session. A handle is
+// the only thing a mention needs, and the claim documents are readable by
+// anyone: that is what makes a quiet person nameable instead of only the
+// people this browser happens to have seen.
+export async function listHandles(limitN = 500) {
+  try {
+    const snap = await getDocs(query(collection(db, "usernames"), limit(limitN)));
+    return snap.docs.map((d) => ({ username: d.id, uid: d.data().uid }));
+  } catch (e) { return []; }
+}
+
 // Who owns a handle, for a person filling their own circles. The claim document
 // is public because a handle has to be checkable before it is taken.
 export async function uidForHandle(handle) {
@@ -976,6 +1037,69 @@ export async function exportEverything() {
     comments: out.posts.reduce((n, p) => n + p.comments.length, 0),
     communities: out.communities.length,
     reports: out.reports.length
+  };
+  return out;
+}
+
+// ---- my own data, as one file -------------------------------------------
+// Only what the rules let a person read about themselves: their profile, the
+// discussions they wrote, the comments they wrote (a collection-group query the
+// rules answer only for the caller's own authorId), their capsules, the
+// messages they sent, the people they follow and who follows them, and their
+// saves. Nothing written by anyone else, and no password or token.
+export async function exportMyData() {
+  const u = auth.currentUser;
+  if (!u) throw new Error("سجّل دخولك الأول");
+  const uid = u.uid;
+  const out = {
+    takenAt: new Date().toISOString(),
+    account: { uid, email: u.email || "", created: u.metadata?.creationTime || "" },
+    profile: null, discussions: [], comments: [], capsules: [], messages: [],
+    following: [], followers: [], bookmarks: [], communitiesOwned: []
+  };
+  const plain = (d) => {
+    const o = { id: d.id };
+    const data = d.data() || {};
+    Object.keys(data).forEach((k) => {
+      const v = data[k];
+      if (v && typeof v.toDate === "function") o[k] = v.toDate().toISOString();
+      else if (Array.isArray(v)) o[k] = v.map((x) => (x && typeof x === "object" ? JSON.parse(JSON.stringify(x)) : x));
+      else if (v && typeof v === "object") o[k] = JSON.parse(JSON.stringify(v));
+      else o[k] = v;
+    });
+    return o;
+  };
+  const grab = async (make) => {
+    try { return (await getDocs(make())).docs.map(plain); }
+    catch (e) { console.warn("export skipped one part", e?.code || e?.message); return []; }
+  };
+  try {
+    const me = await getDoc(doc(db, "users", uid));
+    out.profile = me.exists() ? plain(me) : null;
+  } catch (e) { console.warn("export profile", e?.code || e?.message); }
+  out.discussions = await grab(() => query(collection(db, "posts"), where("authorId", "==", uid), limit(500)));
+  out.comments = await grab(() => query(collectionGroup(db, "comments"), where("authorId", "==", uid), limit(500)));
+  out.capsules = await grab(() => query(collection(db, "capsules"), where("authorId", "==", uid), limit(200)));
+  out.communitiesOwned = await grab(() => query(collection(db, "communities"), where("ownerId", "==", uid), limit(200)));
+  out.following = await grab(() => collection(db, "users", uid, "following"));
+  out.followers = await grab(() => collection(db, "users", uid, "followers"));
+  out.bookmarks = await grab(() => collection(db, "bookmarks", uid, "items"));
+  // The messages I sent, from the chats I am in. A chat's messages are readable
+  // by both members, so the filter to my own senderId is a courtesy, not a rule.
+  const chats = await grab(() => query(collection(db, "chats"), where("members", "array-contains", uid), limit(200)));
+  for (const c of chats) {
+    const mine = await grab(() => query(collection(db, "chats", c.id, "messages"), where("senderId", "==", uid), limit(500)));
+    mine.forEach((m) => out.messages.push({ chatId: c.id, ...m }));
+  }
+  out.counts = {
+    discussions: out.discussions.length,
+    comments: out.comments.length,
+    capsules: out.capsules.length,
+    messages: out.messages.length,
+    following: out.following.length,
+    followers: out.followers.length,
+    bookmarks: out.bookmarks.length,
+    communitiesOwned: out.communitiesOwned.length
   };
   return out;
 }

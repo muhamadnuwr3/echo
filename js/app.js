@@ -11,10 +11,10 @@ import {
   createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
   chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
   watchChat, markChatReadTo, VOICE_COMMENT_BODY, isVoiceOnly, uidForHandle, VOICE_MSG_TEXT, isVoiceMsg,
-  setPostFollow, watchPostFollow, postFollowers,
+  setPostFollow, watchPostFollow, postFollowers, createCapsule, watchMyCapsules, getCapsule, countCollection, listHandles,
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
-  setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
+  setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything, exportMyData,
   watchSessions, watchMySession, startSession, touchSession, endSession, clearAllSessions,
   sendVerification, refreshVerification,
   watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
@@ -90,10 +90,10 @@ const state = {
   profileUid: null, profileUser: null, profilePosts: [],
   profilePhoto: null, profileCover: null, followers: 0, following: 0,
   editPhoto: null, editCover: null, punsubs: [],
-  notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
+  notifications: [], unread: 0, notifUnsub: null, postLoaded: false, handles: null, handlesLoading: false,
   soundOn: true, seenNotifs: new Set(), notifBase: false, lastUnreadMsgs: null,
   chatMeta: null, chatMetaUnsub: null, readMarked: {},
-  commentVoice: null, feedFilter: "all", session: null, sessionMood: "any", replyMsg: null, followUnsub: null,
+  commentVoice: null, feedFilter: "all", session: null, sessionMood: "any", replyMsg: null, followUnsub: null, capsuleUnsub: null,
   postType: "discussion", postAudience: "everyone", communityType: "all", msgVoice: null,
   calmShown: new Set(), calmShowAll: false,
   searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
@@ -2207,6 +2207,31 @@ async function shareSummaryImage(btn) {
 }
 
 /* ----- comments ----- */
+// A mention is coloured only when the handle belongs to someone the app knows:
+// a word that looks like a name but belongs to nobody stays ordinary text.
+function knownHandle(word) {
+  const want = String(word || "").replace(/^@/, "").toLowerCase();
+  if (!want) return false;
+  return Object.keys(state.users || {}).some(
+    (id) => String(state.users[id]?.username || "").toLowerCase() === want
+  );
+}
+
+function commentBodyNode(text) {
+  const node = el("div", "comment-body");
+  const re = /@[a-z0-9_]{3,20}/gi;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) node.append(document.createTextNode(text.slice(last, m.index)));
+    if (knownHandle(m[0])) node.append(el("span", "mention", m[0]));
+    else node.append(document.createTextNode(m[0]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) node.append(document.createTextNode(text.slice(last)));
+  return node;
+}
+
 function renderComments() {
   const list = $("#comments-list");
   list.innerHTML = "";
@@ -2240,7 +2265,7 @@ function renderComments() {
     top.append(ca);
     top.append(el("span", "comment-time", timeAgo(c.createdAt)));
     main.append(top);
-    if (c.body && !isVoiceOnly(c.body)) main.append(el("div", "comment-body", c.body));
+    if (c.body && !isVoiceOnly(c.body)) main.append(commentBodyNode(c.body));
     if (c.voice && c.voice.url) {
       const au = el("audio", "c-voice");
       au.controls = true;
@@ -2455,6 +2480,128 @@ on("#comment-voice", "click", async () => {
   catch (ex) { cvReset(); cvStatus("مفيش إذن للتسجيل من المتصفح."); }
 });
 
+/* ----- mentions: @ then a name, and the person hears about it ------------- */
+// The list is built from the people this browser already knows, so opening it
+// costs no read. A handle is only ever inserted; whether a person exists is
+// decided when the comment is sent, from the public usernames collection.
+let mentionStart = -1;
+
+// The names come from every handle that exists, not only from the people this
+// browser has already seen, so someone who has been quiet can still be named.
+// The handles are read once per session; the display names come from the
+// profiles already in memory when they are known.
+function mentionMatches(q) {
+  const me = state.user?.uid;
+  const needle = normAr(q || "");
+  const seen = new Set();
+  const rows = [];
+  const add = (uid, username, name) => {
+    if (!uid || uid === me || seen.has(uid)) return;
+    const u = String(username || "").trim().toLowerCase();
+    if (!u) return;
+    seen.add(uid);
+    const h = normAr(u);
+    const n = normAr(name || "");
+    let score = -1;
+    if (!needle) score = 0;
+    else if (h.startsWith(needle)) score = 3;
+    else if (n.startsWith(needle)) score = 2;
+    else if (h.includes(needle) || n.includes(needle)) score = 1;
+    if (score >= 0) rows.push({ id: uid, username: u, name: name || u, score });
+  };
+  (state.handles || []).forEach((h) => add(h.uid, h.username, state.users[h.uid]?.displayName));
+  Object.keys(state.users || {}).forEach((id) => {
+    const u = state.users[id] || {};
+    if (u.username) add(id, u.username, u.displayName);
+  });
+  rows.sort((a, b) => b.score - a.score || a.username.localeCompare(b.username));
+  return rows.slice(0, 6);
+}
+
+// One read, the first time the list is opened in this session. Until it lands
+// the list still works from the people already in memory.
+function loadHandlesOnce() {
+  if (state.handles || state.handlesLoading) return;
+  state.handlesLoading = true;
+  listHandles().then((rows) => {
+    state.handles = rows;
+    state.handlesLoading = false;
+    const ta = $("#comment-input");
+    if (ta && document.activeElement === ta) paintMentions(ta);
+  }).catch(() => { state.handlesLoading = false; });
+}
+
+function hideMentions() {
+  const box = $("#mention-suggest");
+  if (box) { box.hidden = true; box.innerHTML = ""; }
+  mentionStart = -1;
+}
+
+function paintMentions(ta) {
+  const box = $("#mention-suggest");
+  if (!box || !ta) return;
+  const before = ta.value.slice(0, ta.selectionStart);
+  const m = before.match(/(^|\s)@([a-z0-9_]*)$/i);
+  if (!m) { hideMentions(); return; }
+  mentionStart = before.length - m[2].length - 1;
+  loadHandlesOnce();
+  const rows = mentionMatches(m[2]);
+  box.innerHTML = "";
+  if (!rows.length) {
+    box.append(el("div", "mention-row", "مفيش حد باليوزر ده. تقدر تكتبه كامل بنفسك."));
+    box.hidden = false;
+    return;
+  }
+  rows.forEach((r) => {
+    const b = el("button", "mention-row");
+    b.type = "button";
+    b.append(avatarFor(r.id, r.name));
+    const col = el("div");
+    col.append(el("div", null, r.name));
+    col.append(el("div", "mh", "@" + r.username));
+    b.append(col);
+    b.addEventListener("mousedown", (ev) => ev.preventDefault());
+    b.addEventListener("click", () => {
+      const ta2 = $("#comment-input");
+      if (!ta2 || mentionStart < 0) { hideMentions(); return; }
+      const caret = ta2.selectionStart;
+      const head = ta2.value.slice(0, mentionStart);
+      const tail = ta2.value.slice(caret);
+      const insert = "@" + r.username + " ";
+      ta2.value = head + insert + tail;
+      const pos = head.length + insert.length;
+      ta2.focus();
+      ta2.setSelectionRange(pos, pos);
+      hideMentions();
+    });
+    box.append(b);
+  });
+  box.hidden = false;
+}
+
+on("#comment-input", "input", () => paintMentions($("#comment-input")));
+on("#comment-input", "click", () => paintMentions($("#comment-input")));
+on("#comment-input", "blur", () => setTimeout(hideMentions, 200));
+on("#comment-input", "keydown", (e) => { if (e.key === "Escape") hideMentions(); });
+
+// A handle written in a comment is resolved when it is sent. One that does not
+// exist stays plain text and nobody is notified: the app never announces a
+// person it cannot find. Nobody is notified twice for one comment.
+async function notifyMentions(body, post, commentId, already) {
+  const handles = Array.from(new Set((String(body || "").match(/@([a-z0-9_]{3,20})/gi) || [])
+    .map((x) => x.slice(1).toLowerCase())));
+  if (!handles.length || !post) return;
+  const meName = state.users[state.user?.uid]?.displayName || "";
+  for (const h of handles) {
+    let uid = null;
+    try { uid = await uidForHandle(h); } catch (e) { uid = null; }
+    if (!uid || uid === state.user?.uid || already.has(uid)) continue;
+    already.add(uid);
+    notify(uid, { type: "mention", targetId: post.id + ":" + commentId, postId: post.id,
+      postTitle: post.title, commentId, body, actorName: meName }).catch(() => {});
+  }
+}
+
 on("#comment-form", "submit", async (e) => {
   e.preventDefault();
   const input = $("#comment-input");
@@ -2467,12 +2614,14 @@ on("#comment-form", "submit", async (e) => {
     const parent = state.replyTo;
     const post = state.post;
     const me = state.users[state.user?.uid]?.displayName || "";
-    await addComment(state.postId, {
+    const commentId = await addComment(state.postId, {
       body,
       parentId: parent?.id || null,
       rootId: parent ? (parent.rootId || parent.id) : null,
       voice
     });
+    // Who already heard about this comment, so a mention does not arrive twice.
+    const alreadyTold = new Set();
     if (post) {
       // A voice-only comment must not arrive as a blank notification: the
       // person reading it is told it is a recording, and taps through to hear it.
@@ -2481,19 +2630,27 @@ on("#comment-form", "submit", async (e) => {
         commentId: ""
       };
       if (parent && parent.authorId && parent.authorId !== state.user?.uid && state.users[parent.authorId]) {
+        alreadyTold.add(parent.authorId);
         notify(parent.authorId, { ...payload, type: "reply", targetId: parent.id });
       } else if (post.authorId && post.authorId !== state.user?.uid && state.users[post.authorId]) {
+        alreadyTold.add(post.authorId);
         notify(post.authorId, { ...payload, type: "comment", targetId: post.id });
       }
       // Everyone following this discussion hears about it too, except the author
       // and the person writing. The list is capped: a notification is a write,
       // and a popular discussion must not turn one comment into hundreds.
-      postFollowers(post.id, 20).then((ids) => {
+      // A person who is named in the comment hears that, not the generic
+      // "someone commented" line, so the names go first and the followers hear
+      // about it second, minus whoever was already told.
+      (async () => {
+        await notifyMentions(body, post, commentId, alreadyTold);
+        let ids = [];
+        try { ids = await postFollowers(post.id, 20); } catch (e) { ids = []; }
         ids.forEach((uid) => {
-          if (uid === state.user?.uid || uid === post.authorId) return;
-          notify(uid, { ...payload, type: "postfollow", targetId: post.id });
+          if (uid === state.user?.uid || uid === post.authorId || alreadyTold.has(uid)) return;
+          notify(uid, { ...payload, type: "postfollow", targetId: post.id }).catch(() => {});
         });
-      }).catch(() => {});
+      })().catch(() => {});
     }
     input.value = "";
     cvReset();
@@ -3046,6 +3203,7 @@ function notifText(n) {
   if (n.type === "comment") return `${who} علّق على نقاشك${n.postTitle ? ": " + n.postTitle : ""}`;
   if (n.type === "reply") return `${who} رد على تعليقك`;
   if (n.type === "postfollow") return `${who} علّق على نقاش بتتابعه${n.postTitle ? ": " + n.postTitle : ""}`;
+  if (n.type === "mention") return `${who} ذكرك في تعليق${n.postTitle ? ": " + n.postTitle : ""}`;
   if (n.type === "follow") return `${who} بقى يتابعك`;
   return "تنبيه";
 }
@@ -3260,6 +3418,68 @@ function feedSessionCard() {
   return box;
 }
 
+/* ------------------------------- first run ------------------------------- */
+// Three short screens, once, and skippable with one tap. Nothing in them shows
+// activity that does not exist: they describe what the app does, and the third
+// one points at the daily question that is actually on the feed.
+const WELCOME = [
+  {
+    kicker: "إيكو · من WASLA",
+    title: "نقاشات بتتلخص",
+    text: "افتح نقاش، والناس ترد. إيكو يجمّع الآراء المتشابهة، ويوريك نقاط الاتفاق والاختلاف، وكل نقطة مربوطة بالتعليق اللي قالها."
+  },
+  {
+    kicker: "كل يوم",
+    title: "سؤال النهارده",
+    text: "في أول الصفحة سؤال جديد كل يوم. ترد عليه وتشوف رأي الناس، ولو مش عايز تشارك تقدر تقرا بس."
+  },
+  {
+    kicker: "ابدأ",
+    title: "سجّل دخولك أو اتفرج",
+    text: "تقدر تقرا كزائر. عشان تنشر أو تعلّق، سجّل دخولك بالإيميل أو بجوجل. تقدر تخطّى الشرح ده في أي وقت."
+  }
+];
+
+function welcomeStep(i) {
+  const box = $("#welcome");
+  if (!box) return;
+  const step = WELCOME[i];
+  const host = $("#welcome-step");
+  host.innerHTML = "";
+  host.append(el("div", "welcome-kicker", step.kicker));
+  host.append(el("h2", "welcome-title", step.title));
+  host.append(el("p", "welcome-text", step.text));
+  const dots = $("#welcome-dots");
+  if (dots) [...dots.children].forEach((d, n) => d.classList.toggle("on", n === i));
+  const next = $("#welcome-next");
+  if (next) next.textContent = i === WELCOME.length - 1 ? "يلا بينا" : "التالي";
+  box.dataset.step = String(i);
+}
+
+function closeWelcome() {
+  const box = $("#welcome");
+  if (box) box.hidden = true;
+  try { localStorage.setItem("echo_welcome", "1"); } catch (e) {}
+}
+
+on("#welcome-skip", "click", closeWelcome);
+on("#welcome-next", "click", () => {
+  const box = $("#welcome");
+  const i = Number(box?.dataset.step || 0);
+  if (i >= WELCOME.length - 1) { closeWelcome(); return; }
+  welcomeStep(i + 1);
+});
+
+function maybeWelcome() {
+  let seen = null;
+  try { seen = localStorage.getItem("echo_welcome"); } catch (e) {}
+  if (seen) return;
+  const box = $("#welcome");
+  if (!box) return;
+  welcomeStep(0);
+  box.hidden = false;
+}
+
 /* --------------------------------- boot --------------------------------- */
 // The opening mark is decoration, never a gate: it goes as soon as the first
 // frame is ready, and is removed on a hard 700ms cap whatever happens.
@@ -3277,6 +3497,13 @@ setTimeout(hideSplash, 700);
 // have already recorded those, so returning is silent.
 initSound();
 loadDaily();
+maybeWelcome();
+
+// A capsule link. It is read from the address, so a capsule can be shared
+// without ever being listed anywhere.
+if (location.hash && location.hash.indexOf("#c=") === 0) {
+  setTimeout(() => openCapsuleLink(location.hash.slice(3)), 1500);
+}
 
 // A Google redirect lands back here with the credential waiting. It is read once,
 // and a failure is shown on the sign-in screen rather than swallowed.
@@ -4562,12 +4789,165 @@ on("#tr-btn", "click", async () => {
 on("#nav-more", "click", () => {
   const mod = $("#more-mod");
   if (mod) mod.hidden = !state.isOwner;
+  const statsBtn = $("#more-stats");
+  if (statsBtn) statsBtn.hidden = !state.isOwner;
   $("#more-modal").hidden = false;
 });
 on("#more-close", "click", () => { $("#more-modal").hidden = true; });
 on("#more-explore", "click", () => { $("#more-modal").hidden = true; openExplore(); });
 on("#more-rooms", "click", () => { $("#more-modal").hidden = true; openRooms(); });
 on("#more-saved", "click", () => { $("#more-modal").hidden = true; openSaved(); });
+on("#more-capsule", "click", () => { $("#more-modal").hidden = true; openCapsules(); });
+on("#more-problem", "click", () => { $("#more-modal").hidden = true; $("#problem-error").textContent = ""; $("#problem-modal").hidden = false; });
+on("#problem-cancel", "click", () => { $("#problem-modal").hidden = true; });
+on("#about-close", "click", () => { $("#about-modal").hidden = true; });
+on("#more-about", "click", () => { $("#more-modal").hidden = true; $("#about-modal").hidden = false; });
+
+// Something went wrong: the words go to the same reports queue the app already
+// uses, and the screen says plainly that they were sent and that no reply is
+// promised. It does not pretend to be a support desk.
+on("#problem-send", "click", async () => {
+  const err = $("#problem-error");
+  const text = ($("#problem-text").value || "").trim();
+  err.textContent = "";
+  if (!state.user) { err.textContent = "سجّل دخولك الأول عشان نعرف مين بيبلغ."; return; }
+  if (text.length < 10) { err.textContent = "اكتب شوية تفاصيل أكتر (١٠ حروف على الأقل)."; return; }
+  const btn = $("#problem-send");
+  btn.disabled = true;
+  try {
+    await fileReport({ targetType: "app", targetId: "app", targetOwnerId: null, reason: text });
+    $("#problem-text").value = "";
+    $("#problem-modal").hidden = true;
+    toast("اتبعتت لصاحب الموقع. مفيش رد مضمون، بس هي متسجلة.");
+  } catch (ex) {
+    err.textContent = ex?.message || "مش عارف أبعت دلوقتي. جرّب تاني.";
+  } finally { btn.disabled = false; }
+});
+on("#more-stats", "click", () => { $("#more-modal").hidden = true; openStats(); });
+on("#stats-close", "click", () => { $("#stats-modal").hidden = true; });
+
+// The owner's numbers, from what already exists. Nothing new is counted: there is
+// no record of who opened the app, so there is no number for it, and the screen
+// says that in one line rather than showing a guess.
+async function openStats() {
+  if (!state.isOwner) return;
+  $("#stats-modal").hidden = false;
+  const box = $("#stats-body");
+  box.innerHTML = "";
+  box.append(el("div", "hint", "بنجمع الأرقام دلوقتي…"));
+  const [users, communities, reports] = await Promise.all([
+    countCollection("users"), countCollection("communities"), countCollection("reports")
+  ]);
+  const posts = state.discussions.filter((d) => !d.hidden);
+  const comments = posts.reduce((n, d) => n + (d.commentCount || 0), 0);
+  box.innerHTML = "";
+  const line = (label, value, note) => {
+    const row = el("div", "set-row");
+    const left = el("div", null);
+    left.append(el("div", "lbl", label));
+    if (note) left.append(el("div", "hint", note));
+    row.append(left, el("div", "lbl", value));
+    box.append(row);
+  };
+  const num = (r, cappedNote) => (r.n === null ? "مش متاح" : String(r.n) + (r.capped ? " (على الأقل)" : ""));
+  line("حسابات", num(users), users.n === null ? "مش قادر أقرا القايمة." : null);
+  line("نقاشات", String(posts.length), "النقاشات اللي الحساب ده يقدر يقراها: النقاشات المقفولة لغير صاحبها مش بتتحسب.");
+  line("تعليقات", String(comments), "مجموع عدّاد التعليقات على النقاشات اللي فوق.");
+  line("مجتمعات", num(communities), null);
+  line("إبلاغات", num(reports), reports.n === null ? "الإبلاغات بتتقرا لصاحب الموقع بس." : null);
+  line("فتحوا التطبيق", "مش بنقيسه", "مفيش سجل لفتح التطبيق، ومش هنخترع رقم. لو عايزه بعدين، بيحتاج عدّاد جديد وانت اللي تقرر.");
+}
+on("#capsule-close", "click", () => { $("#capsule-modal").hidden = true; });
+
+// A time capsule: written now, locked until its date by the rules, then readable
+// by anyone with its link. The app says that plainly rather than implying it will
+// turn up in the feed.
+function capsuleDateText(ts) {
+  const ms = ts && typeof ts.toMillis === "function" ? ts.toMillis() : 0;
+  if (!ms) return "";
+  try { return new Intl.DateTimeFormat("ar-EG", { dateStyle: "medium" }).format(new Date(ms)); }
+  catch (e) { return new Date(ms).toISOString().slice(0, 10); }
+}
+
+function openCapsules() {
+  if (!state.user) { show("auth"); return; }
+  $("#capsule-error").textContent = "";
+  $("#capsule-modal").hidden = false;
+  if (state.capsuleUnsub) { try { state.capsuleUnsub(); } catch {} }
+  state.capsuleUnsub = watchMyCapsules(state.user.uid, (rows) => {
+    const box = $("#capsule-list");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!rows.length) { box.append(el("div", "hint", "مفيش كبسولات لسه.")); return; }
+    rows.forEach((c) => {
+      const open = (c.publishAt?.toMillis?.() || 0) <= Date.now();
+      const row = el("div", "set-row");
+      const left = el("div", null);
+      left.append(el("div", "lbl", c.title || "كبسولة"));
+      left.append(el("div", "hint", (open ? "اتفتحت · " : "مقفولة لحد · ") + capsuleDateText(c.publishAt)));
+      const b = el("button", "btn ghost", open ? "افتح" : "اللينك");
+      b.type = "button";
+      b.addEventListener("click", async () => {
+        const link = location.origin + location.pathname + "#c=" + c.id;
+        try { await navigator.clipboard.writeText(link); toast(open ? "اللينك اتنسخ. أي حد عنده اللينك يقدر يقراها." : "اللينك اتنسخ. مش هيفتح لحد التاريخ."); }
+        catch (e) { toast(link); }
+      });
+      row.append(left, b);
+      box.append(row);
+    });
+  });
+}
+
+on("#capsule-save", "click", async () => {
+  const err = $("#capsule-error");
+  err.textContent = "";
+  const title = $("#capsule-title").value.trim();
+  const body = $("#capsule-body").value.trim();
+  const day = ($("#capsule-date").value || "").trim();
+  if (!body) { err.textContent = "اكتب حاجة الأول."; return; }
+  // Day, month, year - the order an Arabic reader expects. The value that gets
+  // stored is a real date, so the lock is unaffected by how it was typed.
+  const m = day.match(/^\s*(\d{1,2})\s*[\/\-.،]\s*(\d{1,2})\s*[\/\-.،]\s*(\d{4})\s*$/);
+  if (!m) { err.textContent = "التاريخ بالشكل ده: يوم/شهر/سنة، مثال 31/01/2027."; return; }
+  const dd = Number(m[1]), mm = Number(m[2]), yy = Number(m[3]);
+  const when = new Date(yy, mm - 1, dd, 9, 0, 0);
+  if (when.getFullYear() !== yy || when.getMonth() !== mm - 1 || when.getDate() !== dd) {
+    err.textContent = "التاريخ ده مش موجود في التقويم. راجعه.";
+    return;
+  }
+  if (when.getTime() <= Date.now()) { err.textContent = "التاريخ لازم يكون في المستقبل."; return; }
+  const btn = $("#capsule-save");
+  btn.disabled = true;
+  try {
+    await createCapsule({ title, body, publishAt: when });
+    $("#capsule-title").value = ""; $("#capsule-body").value = ""; $("#capsule-date").value = "";
+    toast("اتقفلت. هتفتح يوم " + capsuleDateText({ toMillis: () => when.getTime() }) + "، وباللينك بس.");
+  } catch (ex) {
+    err.textContent = ex?.message || "مش عارف أقفلها";
+  } finally { btn.disabled = false; }
+});
+
+// A capsule link: opened from the address, never listed for anyone else.
+async function openCapsuleLink(id) {
+  try {
+    const c = await getCapsule(id);
+    if (!c) { toast("الكبسولة دي مش موجودة."); return; }
+    const box = el("div", "story-view");
+    box.style.background = "rgba(6,4,12,.88)";
+    const card = el("div", "story-card");
+    card.style.background = "#1a1126";
+    card.append(el("div", null, c.title || ""));
+    card.append(el("div", null, c.body || ""));
+    card.append(el("div", "meta", (c.authorName || "مستخدم") + " · " + capsuleDateText(c.publishAt)));
+    const close = el("button", "story-close", "×");
+    close.type = "button";
+    close.addEventListener("click", () => box.remove());
+    box.append(card, close);
+    document.body.append(box);
+  } catch (e) {
+    toast("الكبسولة دي مقفولة لحد تاريخها.");
+  }
+}
 on("#more-mod", "click", () => { $("#more-modal").hidden = true; openModeration(); });
 
 /* ======================= the pre-launch gate ============================= */
@@ -4700,6 +5080,38 @@ function renderSessions() {
     box.append(row);
   });
 }
+
+/* ----- my own data, one file, from my own account ------------------------ */
+// Built in the browser from what the rules let a person read about themselves.
+// It is a download, not an email, so nothing leaves the device.
+on("#export-data", "click", async () => {
+  if (!state.user) { show("auth"); return; }
+  const btn = $("#export-data");
+  if (!btn) return;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "بنجهّز الملف…";
+  try {
+    const data = await exportMyData();
+    const blob = new Blob([JSON.stringify(data, null, 1)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    a.href = url;
+    a.download = `echo-my-data-${stamp}.json`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    const c = data.counts;
+    toast(`اتنزّل ملفك: ${c.discussions} نقاش · ${c.comments} تعليق · ${c.messages} رسالة.`);
+  } catch (ex) {
+    toast(ex?.message || "مش عارف أجهّز الملف");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+});
 
 on("#sessions-out-all", "click", async () => {
   if (!state.user) return;
