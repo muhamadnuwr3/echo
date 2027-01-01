@@ -10,7 +10,7 @@ import {
   watchCommunities, watchCommunity, watchCommunityMembers, watchCommunityPosts,
   createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
   chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
-  watchChat, markChatReadTo,
+  watchChat, markChatReadTo, VOICE_COMMENT_BODY, isVoiceOnly,
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
   setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
@@ -91,6 +91,8 @@ const state = {
   notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
   soundOn: true, seenNotifs: new Set(), notifBase: false, lastUnreadMsgs: null,
   chatMeta: null, chatMetaUnsub: null, readMarked: {},
+  commentVoice: null, feedFilter: "all", session: null, sessionMood: "any",
+  calmShown: new Set(), calmShowAll: false,
   searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
   communities: [], communityId: null, community: null, communityPosts: [], communityMembers: [],
   communityUnsubs: [], postCommunity: null, editingCommunity: null, postBack: "feed",
@@ -1355,6 +1357,8 @@ function renderFeed() {
   list.innerHTML = "";
   const daily = dailyCard();
   if (daily) list.append(daily);
+  const sess = feedSessionCard();
+  if (sess) list.append(sess);
   $("#fab-new").hidden = state.signedOut || Boolean(state.suspended);
   renderSuspension();
   if (state.signedOut) {
@@ -1387,7 +1391,32 @@ function renderFeed() {
     list.append(box);
     return;
   }
-  state.discussions.filter((d) => !d.hidden).forEach((d) => {
+  const words = blockedWords();
+  const calm = state.prefs && state.prefs.calm === true;
+  const calmOpen = state.calmShowAll;
+  let pool = state.discussions.filter((d) => !d.hidden);
+  if (state.session && state.session.ids) {
+    // A session is a list with an end, so it is not filtered or re-sorted under
+    // the person while they read it.
+    const byId = new Map(state.discussions.map((d) => [d.id, d]));
+    pool = state.session.ids.map((id) => byId.get(id)).filter(Boolean);
+  }
+  const byWords = pool.filter((d) => matchesWords(d, words));
+  pool = pool.filter((d) => !byWords.includes(d));
+  const byCalm = (!calm || calmOpen) ? [] : pool.filter((d) => isToxic((d.title || "") + " " + (d.body || "")));
+  pool = pool.filter((d) => !byCalm.includes(d));
+  const ff = state.session ? "session" : (state.feedFilter || "all");
+  const visible = pool.filter((d) => feedMatches(d, ff));
+  document.querySelectorAll("#feed-filters .ff-chip").forEach((b) => {
+    b.classList.toggle("on", b.dataset.ff === (state.feedFilter || "all"));
+  });
+  if (!visible.length && (byWords.length || byCalm.length || state.feedFilter !== "all")) {
+    const none = el("div", "empty", state.feedFilter === "all"
+      ? "كل النقاشات اتخفت بالفلاتر اللي شغلتها."
+      : "مفيش نقاشات في القسم ده لسه.");
+    list.append(none);
+  }
+  visible.forEach((d) => {
     const card = el("div", "post-card");
     card.setAttribute("role", "button");
     card.tabIndex = 0;
@@ -1423,6 +1452,18 @@ function renderFeed() {
     card.addEventListener("click", () => openPost(d.id));
     list.append(card);
   });
+  if (byWords.length) {
+    const note = el("div", "hidden-note", `اتخفى ${byWords.length} نقاش لأن فيه كلمة من قائمتك. القائمة في الإعدادات، وتقدر تشيل الكلمة من هناك.`);
+    list.append(note);
+  }
+  if (byCalm.length) {
+    const note = el("div", "hidden-note", `اتخفى ${byCalm.length} نقاش بفلتر الكلام الجارح. الفلتر بيمسك كلمات من قائمة معروفة، مش فاهم للمعنى.`);
+    const b = el("button", "btn ghost", "اظهر الكل");
+    b.type = "button";
+    b.addEventListener("click", () => { state.calmShowAll = true; renderFeed(); });
+    note.append(b);
+    list.append(note);
+  }
 }
 
 function openComposer(communityId, prefill = null) {
@@ -1922,6 +1963,16 @@ function renderComments() {
   const repliesOf = (id) => state.comments.filter((c) => c.parentId === id && !c.hidden);
 
   const node = (c, isReply) => {
+    // The calm filter is a word list, not an opinion about the person. Anything
+    // it hides can be opened with one tap, and the note says so.
+    if (state.prefs && state.prefs.calm === true && !state.calmShown.has(c.id) && isToxic(c.body)) {
+      const w = el("div", "hidden-note", "اتخفى لأن فيه كلمة من قائمة الجرح اللي انت شغلتها. ده فلتر، مش حكم على حد.");
+      const b = el("button", "btn ghost", "اظهر التعليق");
+      b.type = "button";
+      b.addEventListener("click", () => { state.calmShown.add(c.id); renderComments(); });
+      w.append(b);
+      return w;
+    }
     const wrap = el("div", "comment" + (isReply ? " reply" : "") + (state.highlight.has(c.id) ? " hl" : ""));
     wrap.dataset.cid = c.id;
     wrap.append(avatarFor(c.authorId, c.authorName));
@@ -1934,7 +1985,15 @@ function renderComments() {
     top.append(ca);
     top.append(el("span", "comment-time", timeAgo(c.createdAt)));
     main.append(top);
-    main.append(el("div", "comment-body", c.body));
+    if (c.body && !isVoiceOnly(c.body)) main.append(el("div", "comment-body", c.body));
+    if (c.voice && c.voice.url) {
+      const au = el("audio", "c-voice");
+      au.controls = true;
+      au.preload = "metadata";
+      au.src = c.voice.url;
+      main.append(au);
+      main.append(el("div", "comment-time", "تعليق صوتي · " + (c.voice.secs || 0) + " ثانية"));
+    }
 
     const actions = el("div", "comment-actions");
     const liked = (c.likedBy || []).includes(state.user?.uid);
@@ -2046,11 +2105,77 @@ on("#reply-cancel", "click", () => {
 });
 on("#visitor-login", "click", () => show("auth"));
 
+/* ------------------ a voice note instead of words ----------------------- */
+// Same recorder and same Cloudinary preset as a discussion's voice note, kept
+// here so a comment can be spoken without touching the rules: a voice-only
+// comment still carries a short marker as its body.
+let cvRecorder = null, cvChunks = [], cvStream = null, cvTimer = null, cvSecs = 0;
+
+function cvStatus(text, show = true) {
+  const box = $("#comment-voice-status");
+  if (!box) return;
+  box.hidden = !show;
+  box.textContent = text || "";
+}
+
+function cvReset() {
+  if (cvTimer) { clearInterval(cvTimer); cvTimer = null; }
+  if (cvStream) { try { cvStream.getTracks().forEach((t) => t.stop()); } catch {} cvStream = null; }
+  cvRecorder = null;
+  cvChunks = [];
+  const b = $("#comment-voice");
+  if (b) { b.classList.remove("rec"); b.setAttribute("aria-pressed", "false"); b.textContent = "🎙️"; }
+}
+
+async function cvStart() {
+  if (!state.user) { show("auth"); return; }
+  if (!navigator.mediaDevices || !window.MediaRecorder) { cvStatus("الجهاز أو المتصفح ده مش بيسجّل صوت."); return; }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  cvStream = stream;
+  cvChunks = [];
+  cvSecs = 0;
+  cvRecorder = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "" });
+  cvRecorder.ondataavailable = (e) => { if (e.data && e.data.size) cvChunks.push(e.data); };
+  cvRecorder.onstop = async () => {
+    const blob = new Blob(cvChunks, { type: cvRecorder?.mimeType || "audio/webm" });
+    const secs = cvSecs;
+    const tooLong = secs > 60;
+    cvReset();
+    if (tooLong) { cvStatus("التسجيل كان " + secs + " ثانية، والحد دقيقة. اتمسح، سجّل تاني."); return; }
+    cvStatus("بنرفع التسجيل…");
+    try {
+      const out = await storage.putVoice(state.user.uid, blob, secs);
+      state.commentVoice = out;
+      cvStatus("التسجيل جاهز: " + secs + " ثانية. اضغط إرسال.");
+    } catch (ex) {
+      state.commentVoice = null;
+      cvStatus(ex?.message || "الرفع مامشيش.");
+    }
+  };
+  cvRecorder.start();
+  const b = $("#comment-voice");
+  if (b) { b.classList.add("rec"); b.setAttribute("aria-pressed", "true"); b.textContent = "■"; }
+  cvStatus("بنسجّل… ٠ ثانية من ٦٠");
+  cvTimer = setInterval(() => {
+    cvSecs += 1;
+    cvStatus("بنسجّل… " + cvSecs + " ثانية من ٦٠");
+    if (cvSecs >= 60 && cvRecorder && cvRecorder.state === "recording") cvRecorder.stop();
+  }, 1000);
+}
+
+on("#comment-voice", "click", async () => {
+  if (state.signedOut) { show("auth"); return; }
+  if (cvRecorder && cvRecorder.state === "recording") { cvRecorder.stop(); return; }
+  try { await cvStart(); }
+  catch (ex) { cvReset(); cvStatus("مفيش إذن للتسجيل من المتصفح."); }
+});
+
 on("#comment-form", "submit", async (e) => {
   e.preventDefault();
   const input = $("#comment-input");
   const body = input.value.trim();
-  if (!body) return;
+  const voice = state.commentVoice || null;
+  if (!body && !voice) return;
   const btn = $("#comment-submit");
   btn.disabled = true;
   try {
@@ -2060,11 +2185,14 @@ on("#comment-form", "submit", async (e) => {
     await addComment(state.postId, {
       body,
       parentId: parent?.id || null,
-      rootId: parent ? (parent.rootId || parent.id) : null
+      rootId: parent ? (parent.rootId || parent.id) : null,
+      voice
     });
     if (post) {
+      // A voice-only comment must not arrive as a blank notification: the
+      // person reading it is told it is a recording, and taps through to hear it.
       const payload = {
-        postId: post.id, postTitle: post.title, body, actorName: me,
+        postId: post.id, postTitle: post.title, body: body || VOICE_COMMENT_BODY, actorName: me,
         commentId: ""
       };
       if (parent && parent.authorId && parent.authorId !== state.user?.uid && state.users[parent.authorId]) {
@@ -2074,6 +2202,8 @@ on("#comment-form", "submit", async (e) => {
       }
     }
     input.value = "";
+    cvReset();
+    cvStatus("", false);
     state.replyTo = null;
     $("#reply-chip").hidden = true;
     maybeAskPush();
@@ -2656,6 +2786,129 @@ on("#edit-post-form", "submit", async (e) => {
   } finally { btn.disabled = false; }
 });
 
+/* ------------------------- what the feed shows --------------------------- */
+// Three separate things decide what appears, and each says so when it hides
+// something: the tab at the top, the person's own word list, and the calm
+// filter. None of them deletes anything; every hidden item can be opened.
+const BLOCKED_WORDS_MAX = 40;
+
+// Arabic spelling drifts: أ إ آ ا, ى ي, ة ه and the short vowels are the same
+// word to a reader, so a word list has to see them as the same word too.
+function normalizeAr(t) {
+  return String(t || "")
+    .toLowerCase()
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه")
+    .replace(/[\u064B-\u0652]/g, "");
+}
+
+function blockedWords() {
+  const raw = (state.prefs && state.prefs.blockedWords) || [];
+  return raw.map((w) => String(w || "").trim()).filter(Boolean);
+}
+
+function matchesWords(item, words) {
+  if (!words.length) return false;
+  const hay = normalizeAr((item.title || "") + " " + (item.body || ""));
+  return words.some((w) => hay.includes(normalizeAr(w)));
+}
+
+// A short, fixed list, in the open. This is the whole signal: a word match, and
+// the app says that in the settings and next to anything it hides.
+const TOXIC_WORDS = [
+  "غبي", "اغبياء", "حمار", "حقير", "تافه", "قذر", "متخلف", "فاشل", "خول",
+  "شرموط", "عرص", "كلب", "حيوان", "اقتلك", "هقتلك", "اموتك", "وسخ", "زبالة"
+];
+function isToxic(text) {
+  const hay = normalizeAr(text);
+  return TOXIC_WORDS.some((w) => hay.includes(normalizeAr(w)));
+}
+
+function feedMatches(d, ff) {
+  const following = state.myFollowing instanceof Set ? state.myFollowing : new Set();
+  if (ff === "friends") return following.has(d.authorId);
+  if (ff === "communities") return Boolean(d.communityId);
+  if (ff === "suggested") return !d.communityId && !following.has(d.authorId);
+  return true;
+}
+
+on("#feed-filters", "click", (e) => {
+  const b = e.target.closest(".ff-chip");
+  if (!b) return;
+  state.feedFilter = b.dataset.ff || "all";
+  state.session = null;
+  renderFeed();
+});
+
+/* ------------------- a session that has an end --------------------------- */
+// He asked for a list that finishes instead of a feed that never does. The
+// person says how long and what they are after; the app builds a short list,
+// shows it as one session, and puts a "خلصت" button at the top of it.
+const MOOD_WORDS = {
+  laugh: ["ضحك", "نكتة", "كوميدي", "فكاهة", "مضحك", "هزار", "ضحكه"],
+  learn: ["تعلم", "اتعلم", "درس", "شرح", "كورس", "مذاكرة", "تعليم", "مهارة", "ازاي"],
+  news: ["خبر", "اخبار", "عاجل", "تصريح", "قرار", "حكومة", "اقتصاد", "مباراة", "النهارده"]
+};
+
+function feedSessionFor(minutes, mood) {
+  const pool = state.discussions.filter((d) => !d.hidden);
+  const words = MOOD_WORDS[mood] || null;
+  let scored = pool;
+  if (words) {
+    const hit = pool.filter((d) => words.some((w) => normalizeAr((d.title || "") + " " + (d.body || "")).includes(normalizeAr(w))));
+    if (hit.length) scored = hit;
+  }
+  const n = Math.max(1, Math.min(scored.length, Math.round(Number(minutes) / 3)));
+  return scored.slice(0, n).map((d) => d.id);
+}
+
+function startFeedSession(minutes, mood) {
+  const ids = feedSessionFor(minutes, mood);
+  if (!ids.length) { toast("مفيش نقاشات كفاية دلوقتي. جرّب بعد شوية."); return; }
+  state.session = { minutes, mood, ids };
+  renderFeed();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function feedSessionCard() {
+  const s = state.session;
+  if (s && s.ids) {
+    const head = el("div", "session-head");
+    head.append(el("span", null, `جلسة ${s.minutes} دقيقة · ${s.ids.length} نقاش · بتخلص لوحدها`));
+    const end = el("button", "btn ghost", "خلصت");
+    end.type = "button";
+    end.addEventListener("click", () => {
+      state.session = null;
+      toast("تمام. الجلسة خلصت.");
+      renderFeed();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    head.append(end);
+    return head;
+  }
+  if (state.signedOut) return null;
+  const box = el("div", "session-card");
+  box.append(el("div", "h", "عندك كام دقيقة؟ اختار، ونجهزلك قائمة تخلص لوحدها."));
+  const mins = el("div", "session-row");
+  [10, 20, 30].forEach((m) => {
+    const b = el("button", "ff-chip", `${m} دقيقة`);
+    b.type = "button";
+    b.addEventListener("click", () => startFeedSession(m, state.sessionMood || "any"));
+    mins.append(b);
+  });
+  box.append(mins);
+  const moods = el("div", "session-row");
+  [["laugh", "أضحك"], ["learn", "أتعلم"], ["news", "أخبار"], ["any", "أي حاجة"]].forEach(([k, label]) => {
+    const b = el("button", "ff-chip" + ((state.sessionMood || "any") === k ? " on" : ""), label);
+    b.type = "button";
+    b.addEventListener("click", () => { state.sessionMood = k; renderFeed(); });
+    moods.append(b);
+  });
+  box.append(moods);
+  return box;
+}
+
 /* --------------------------------- boot --------------------------------- */
 // The opening mark is decoration, never a gate: it goes as soon as the first
 // frame is ready, and is removed on a hard 700ms cap whatever happens.
@@ -3191,6 +3444,66 @@ function renderSettings() {
     if (!p) { pushRowEl.remove(); return; }
     fillPushRow(pushRowEl, p);
   });
+
+  // The word list lives in the person's own settings document, so it is theirs
+  // alone: nobody else reads it and it hides nothing for anyone else.
+  const wLeft = el("div", null);
+  wLeft.append(el("div", "lbl", "كلمات محجوبة"));
+  wLeft.append(el("div", "hint", "أي نقاش أو تعليق فيه واحدة من الكلمات دي بيتخفي عندك انت بس. القائمة في إعداداتك، مش في مكان عام."));
+  const words = Array.isArray(p.blockedWords) ? p.blockedWords.slice() : [];
+  const wInput = el("input");
+  wInput.placeholder = "اكتب كلمة";
+  wInput.id = "blocked-word-input";
+  wInput.setAttribute("dir", "auto");
+  wInput.style.marginTop = "6px";
+  const wAdd = el("button", "btn ghost", "أضف");
+  wAdd.type = "button";
+  wAdd.id = "blocked-word-add";
+  wAdd.style.marginTop = "6px";
+  const wList = el("div", "session-row");
+  wList.style.marginTop = "6px";
+  const drawWords = () => {
+    wList.innerHTML = "";
+    if (!words.length) { wList.append(el("span", "hint", "مفيش كلمات لسه.")); return; }
+    words.forEach((w, i) => {
+      const chip = el("button", "ff-chip", w + " ×");
+      chip.type = "button";
+      chip.setAttribute("aria-label", "شيل الكلمة " + w);
+      chip.addEventListener("click", () => {
+        words.splice(i, 1);
+        save({ blockedWords: words.slice() });
+        drawWords();
+        renderFeed();
+      });
+      wList.append(chip);
+    });
+  };
+  wAdd.addEventListener("click", () => {
+    const v = wInput.value.trim();
+    if (!v) return;
+    if (words.length >= BLOCKED_WORDS_MAX) { toast("الحد " + BLOCKED_WORDS_MAX + " كلمة."); return; }
+    if (!words.some((x) => normalizeAr(x) === normalizeAr(v))) words.push(v);
+    wInput.value = "";
+    save({ blockedWords: words.slice() });
+    drawWords();
+    renderFeed();
+  });
+  wLeft.append(wInput, wAdd, wList);
+  const wRow = el("div", "set-row");
+  wRow.append(wLeft);
+  box.append(wRow);
+  drawWords();
+
+  const calmSel = el("select");
+  [["0", "مقفول"], ["1", "شغال"]].forEach(([v, t]) => { const o = el("option", null, t); o.value = v; calmSel.append(o); });
+  calmSel.id = "calm-select";
+  calmSel.value = p.calm === true ? "1" : "0";
+  calmSel.addEventListener("change", () => {
+    save({ calm: calmSel.value === "1" });
+    state.calmShowAll = false;
+    renderFeed();
+  });
+  row("فلتر الكلام الجارح", "بيمسك كلمات من قائمة معروفة، وبيخفي النقاش أو التعليق اللي فيها. مش فاهم للمعنى ومش حكم على حد، وتقدر تظهر اللي اتخفي في أي وقت.", calmSel);
 
   const nameRow = el("div", "set-row");
   const nl = el("div", null);
