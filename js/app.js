@@ -3504,6 +3504,12 @@ maybeWelcome();
 if (location.hash && location.hash.indexOf("#c=") === 0) {
   setTimeout(() => openCapsuleLink(location.hash.slice(3)), 1500);
 }
+// A capsule link pasted into the address bar of a page that is already open
+// only changes the hash, and a hash change reloads nothing. Without this the
+// link looks dead to anyone who was already on the site.
+window.addEventListener("hashchange", () => {
+  if (location.hash.indexOf("#c=") === 0) openCapsuleLink(location.hash.slice(3));
+});
 
 // A Google redirect lands back here with the credential waiting. It is read once,
 // and a failure is shown on the sign-in screen rather than swallowed.
