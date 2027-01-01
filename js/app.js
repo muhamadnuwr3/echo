@@ -3894,7 +3894,11 @@ async function runAccountDeletion() {
     stopWatching();
 
     deleteStage("بنمسح بياناتك…");
-    await withTimeout(deleteAccountData(uid, handle), 30000, "مسح البيانات");
+    // The sweep now also reaches the person's own comments anywhere, which is a
+    // collection-group query on top of the walks. It is measured in tens of
+    // seconds on a small database, so the cap is generous: a timeout here would
+    // leave the account intact and the person unable to delete it.
+    await withTimeout(deleteAccountData(uid, handle), 90000, "مسح البيانات");
 
     deleteStage("بنمسح الدخول…");
     await withTimeout(deleteAuthAccount(), 20000, "مسح الدخول");
