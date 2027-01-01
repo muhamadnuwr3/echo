@@ -64,9 +64,17 @@ async function messaging() {
   return mod.getMessaging(app);
 }
 
+// A registration that is installed but not yet active would leave the caller
+// waiting on navigator.serviceWorker.ready forever, which reads as a button that
+// does nothing. The wait is bounded, and a worker that is already active is used
+// straight away.
 async function registerWorker() {
   const reg = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
-  await navigator.serviceWorker.ready;
+  if (reg.active) return reg;
+  await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((resolve) => setTimeout(resolve, 12000))
+  ]);
   return reg;
 }
 
@@ -85,17 +93,20 @@ function prefsRef() {
 async function saveDevice(token) {
   const ref = prefsRef();
   const id = deviceId();
-  // The settings document may not exist yet on a fresh account, and an update
-  // to a missing document is refused, so it is created first.
-  await setDoc(ref, { updatedAt: serverTimestamp() }, { merge: true });
-  await updateDoc(ref, {
-    [`pushTokens.${id}`]: {
-      token,
-      ua: String(navigator.userAgent || "").slice(0, 200),
-      platform: /Android/i.test(navigator.userAgent) ? "android" : (/iPhone|iPad/i.test(navigator.userAgent) ? "ios" : "web"),
-      at: Date.now()
+  // One write, not two: a create followed by a field update is two chances to
+  // fail, and a token that never lands is a phone that never rings. A merge on
+  // a nested map keeps the other devices' tokens.
+  await setDoc(ref, {
+    updatedAt: serverTimestamp(),
+    pushTokens: {
+      [id]: {
+        token,
+        ua: String(navigator.userAgent || "").slice(0, 200),
+        platform: /Android/i.test(navigator.userAgent) ? "android" : (/iPhone|iPad/i.test(navigator.userAgent) ? "ios" : "web"),
+        at: Date.now()
+      }
     }
-  });
+  }, { merge: true });
 }
 
 async function dropDevice() {
@@ -122,18 +133,25 @@ export async function enable({ quiet = false } = {}) {
       const asked = await Notification.requestPermission();
       if (asked !== "granted") return { ok: false, error: asked };
     }
-    const mod = await getMessagingModule();
-    const m = await messaging();
-    if (!m) return { ok: false, error: "unsupported" };
-    const reg = await registerWorker();
-    const token = await mod.getToken(m, {
-      vapidKey: pushConfig.vapidKey,
-      serviceWorkerRegistration: reg
-    });
-    if (!token) return { ok: false, error: "no-token" };
-    tokenCache = token;
-    await saveDevice(token);
-    return { ok: true, token };
+    // Nothing here may wait forever. A promise that never settles would leave
+    // the person looking at a button that did nothing at all.
+    const work = (async () => {
+      const mod = await getMessagingModule();
+      const m = await messaging();
+      if (!m) return { ok: false, error: "unsupported" };
+      const reg = await registerWorker();
+      const token = await mod.getToken(m, {
+        vapidKey: pushConfig.vapidKey,
+        serviceWorkerRegistration: reg
+      });
+      if (!token) return { ok: false, error: "no-token" };
+      tokenCache = token;
+      await saveDevice(token);
+      return { ok: true, token };
+    })();
+    const timeout = new Promise((resolve) =>
+      setTimeout(() => resolve({ ok: false, error: "timeout" }), 25000));
+    return await Promise.race([work, timeout]);
   } catch (ex) {
     return { ok: false, error: "failed", detail: String(ex && (ex.code || ex.message || ex)).slice(0, 200) };
   }

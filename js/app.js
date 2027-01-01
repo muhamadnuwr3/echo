@@ -3863,22 +3863,28 @@ function hidePushPrompt() {
 
 async function turnPushOn() {
   const p = await pushModule();
-  if (!p) { toast("التنبيهات مش متاحة في النسخة دي."); return false; }
+  if (!p) { toast("التنبيهات مش متاحة في النسخة دي."); return { ok: false, reason: "مش متاحة في النسخة دي." }; }
   const res = await p.enable();
   if (res.ok) {
-    await savePushPrefs({ push: true, pushPrompted: true });
+    try { await savePushPrefs({ push: true, pushPrompted: true }); }
+    catch (e) { console.warn("push pref not saved", e); }
     toast("تمام. هتوصلك تنبيهات على الجهاز ده.");
-    return true;
+    return { ok: true };
+  }
+  if (res.error === "timeout") {
+    return { ok: false, reason: "المتصفح اتأخر في تسجيل الجهاز. اضغط شغّلها تاني، ولو كرر معاك قول لصاحب الموقع." };
   }
   if (res.error === "denied") {
     await savePushPrefs({ pushPrompted: true });
     toast("المتصفح رفض التنبيهات. تقدر تسمح بيها من إعدادات الموقع في المتصفح.");
-  } else if (res.error === "not-configured") {
-    toast("التنبيهات لسه مش متظبطة على السيرفر.");
-  } else {
-    toast("مقدرتش أشغّل التنبيهات على الجهاز ده. جرّب تاني.");
+    return { ok: false, reason: "المتصفح رفض التنبيهات. اسمح بيها من إعدادات الموقع في المتصفح، وبعدين اضغط شغّلها تاني." };
   }
-  return false;
+  if (res.error === "not-configured") {
+    toast("التنبيهات لسه مش متظبطة على السيرفر.");
+    return { ok: false, reason: "التنبيهات لسه مش متظبطة على السيرفر." };
+  }
+  toast("مقدرتش أشغّل التنبيهات على الجهاز ده. جرّب تاني.");
+  return { ok: false, reason: "مقدرتش أسجّل الجهاز ده. جرّب تاني، ولو كرر معاك قول لصاحب الموقع." };
 }
 
 async function turnPushOff() {
@@ -3919,27 +3925,61 @@ function fillPushRow(rowEl, p) {
 
   if (!st.supported) {
     stateLine("مش مدعومة في المتصفح ده", "off");
-    left.append(el("div", "hint", "المتصفح ده مش بيدعم تنبيهات الموبايل."));
+    left.append(el("div", "hint", "المتصفح ده مش بيدعم تنبيهات الموبايل. جرّب كروم على أندرويد، أو سفاري على آيفون بعد ما تضيف الموقع للشاشة الرئيسية."));
     return;
   }
+  // The truth about this device is whether a token is actually stored for it,
+  // not whether a preference says yes: a preference can read "on" while nothing
+  // can arrive, and that is the silent phone this row exists to prevent.
+  const tokens = (state.prefs && state.prefs.pushTokens) || {};
+  const hasToken = Boolean(tokens[st.deviceId]);
+  const devices = Object.keys(tokens).length;
+
   if (st.permission === "denied") {
     stateLine("مرفوضة من المتصفح", "off");
-    left.append(el("div", "hint", "المتصفح رافض التنبيهات للموقع ده، فمفيش تنبيه هيوصل. اسمح بيها من إعدادات الموقع في المتصفح، وبعدين ارجع هنا."));
+    left.append(el("div", "hint", "المتصفح رافض التنبيهات للموقع ده، فمفيش تنبيه هيوصل. اسمح بيها من إعدادات الموقع في المتصفح، وبعدين اضغط شغّلها هنا."));
     return;
   }
-  const on = Boolean(state.prefs.push) && st.permission === "granted";
-  stateLine(on ? "مفتوحة على الجهاز ده" : "مقفولة على الجهاز ده", on ? "on" : "off");
-  left.append(el("div", "hint", on
-    ? "هيوصلك تنبيه لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول. لكل جهاز على حدة."
-    : "لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول. لكل جهاز على حدة."));
+
+  const on = st.permission === "granted" && hasToken;
+  if (on) {
+    stateLine("مفتوحة على الجهاز ده", "on");
+    left.append(el("div", "hint", "هيوصلك تنبيه لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول."
+      + (devices > 1 ? " التنبيهات مفتوحة على " + devices + " أجهزة." : "")));
+  } else if (st.permission === "granted") {
+    // Allowed in the browser, but this device was never registered: the exact
+    // case that used to leave a silent phone.
+    stateLine("مسموحة في المتصفح، ولسه مش مسجّلة على الجهاز ده", "off");
+    left.append(el("div", "hint", "المتصفح سامح بالتنبيهات، بس الجهاز ده مش مسجّل عندنا، فمفيش حاجة هتوصل. اضغط شغّلها عشان يتسجّل."));
+  } else {
+    stateLine("مقفولة على الجهاز ده", "off");
+    left.append(el("div", "hint", "لما حد يرد على نقاشك أو يعلّق أو يبعتلك رسالة، حتى لو الموقع مقفول. لكل جهاز على حدة."));
+  }
+
   const b = el("button", "btn ghost", on ? "اقفلها على الجهاز ده" : "شغّلها");
   b.type = "button";
+  const why = el("div", "hint");
   b.addEventListener("click", async () => {
     b.disabled = true;
-    if (on) await turnPushOff(); else await turnPushOn();
-    b.disabled = false;
-    if (state.screen === "settings") renderSettings();
+    why.textContent = "";
+    try {
+      if (on) {
+        await turnPushOff();
+      } else {
+        const res = await turnPushOn();
+        if (res && !res.ok && res.reason) why.textContent = res.reason;
+      }
+    } catch (ex) {
+      // Whatever went wrong is said here, on the row, in the person's own
+      // words. A button that goes quiet is worse than an error message.
+      why.textContent = "حصلت مشكلة: " + (ex && (ex.code || ex.message) ? (ex.code || ex.message) : "جرّب تاني");
+      console.error("push row", ex);
+    } finally {
+      b.disabled = false;
+      if (state.screen === "settings") renderSettings();
+    }
   });
+  left.append(why);
   rowEl.append(b);
 }
 
