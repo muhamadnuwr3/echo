@@ -1149,6 +1149,7 @@ export async function deleteAccountData(uid, handle) {
     for (const d of mine.docs) await scrub(d.ref, d.data());
   } catch (e) { console.warn("posts not reachable for the name sweep", e && e.code); }
 
+  let sweptEverywhere = false;
   try {
     // The person's own comments, wherever they sit - including under someone
     // else's circle post, which the public walk cannot reach. The rules allow a
@@ -1159,7 +1160,27 @@ export async function deleteAccountData(uid, handle) {
       const data = d.data();
       if (data && data.authorId === uid) await scrub(d.ref, data);
     }
-  } catch (e) { console.warn("comments not reachable for the name sweep", e && e.code); }
+    sweptEverywhere = true;
+  } catch (e) {
+    // A missing index or a refused query is not a reason to leave the name in
+    // place everywhere: fall back to the discussions anyone may read, and say
+    // in the console that the sweep was partial.
+    console.warn("own-comments sweep fell back to public discussions", e && e.code);
+  }
+  if (!sweptEverywhere) {
+    try {
+      const posts = await getDocs(query(collection(db, "posts"), where("audience", "==", "everyone"), limit(500)));
+      for (const p of posts.docs) {
+        try {
+          const cs = await getDocs(query(collection(db, "posts", p.id, "comments"), limit(300)));
+          for (const d of cs.docs) {
+            const data = d.data();
+            if (data && data.authorId === uid) await scrub(d.ref, data);
+          }
+        } catch (e) { /* a discussion that cannot be read is skipped */ }
+      }
+    } catch (e) { console.warn("public walk for the name sweep failed", e && e.code); }
+  }
 
   await nuke("profile", doc(db, "users", uid));
 
