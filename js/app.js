@@ -11,6 +11,7 @@ import {
   createCommunity, joinCommunity, leaveCommunity, editCommunity, deleteCommunity,
   chatIdFor, watchChats, watchMessages, sendMessage, markChatRead, deleteMessageForMe,
   watchChat, markChatReadTo, VOICE_COMMENT_BODY, isVoiceOnly, uidForHandle, VOICE_MSG_TEXT, isVoiceMsg,
+  setPostFollow, watchPostFollow, postFollowers,
   blockUser, unblockUser, watchBlocked, fileReport,
   watchSuspended, watchReports, hideContent, unhideContent, removeContent, suspendUser, unsuspendUser, resolveReport,
   setMemberRole, removeMember, saveCommunityMeta, suspendUserFor, watchModlog, logMod, exportEverything,
@@ -92,7 +93,7 @@ const state = {
   notifications: [], unread: 0, notifUnsub: null, postLoaded: false,
   soundOn: true, seenNotifs: new Set(), notifBase: false, lastUnreadMsgs: null,
   chatMeta: null, chatMetaUnsub: null, readMarked: {},
-  commentVoice: null, feedFilter: "all", session: null, sessionMood: "any",
+  commentVoice: null, feedFilter: "all", session: null, sessionMood: "any", replyMsg: null, followUnsub: null,
   postType: "discussion", postAudience: "everyone", communityType: "all", msgVoice: null,
   calmShown: new Set(), calmShowAll: false,
   searchIndex: { comments: {}, done: false, running: false }, searchTimer: null, searchBack: "feed",
@@ -609,6 +610,7 @@ function stopDmWatching() {
   state.dmUnsubs = [];
 }
 function stopChatWatching() {
+  if (state.replyMsg) { state.replyMsg = null; const c = $("#msg-reply-chip"); if (c) c.hidden = true; }
   if (state.msgUnsub) { try { state.msgUnsub(); } catch {} state.msgUnsub = null; }
   if (state.chatMetaUnsub) { try { state.chatMetaUnsub(); } catch {} state.chatMetaUnsub = null; }
   state.chatMeta = null;
@@ -737,6 +739,15 @@ function renderChat() {
         img.addEventListener("click", () => storage.read(m.image).then((src) => { if (src) window.open(src, "_blank"); }));
         b.append(img);
       }
+      if (m.replyTo) {
+        const q = el("div", "msg-quote");
+        q.append(el("div", "mq-who", "رد على " + (m.replyTo.from || "رسالة")));
+        q.append(el("div", "mq-text", m.replyTo.preview || ""));
+        const orig = state.messages.find((x) => x.id === m.replyTo.id);
+        const gone = !orig || (orig.deletedFor || []).includes(state.user?.uid);
+        if (gone) q.append(el("div", "mq-gone", "الرسالة الأصلية اتمسحت"));
+        b.append(q);
+      }
       if (m.text && !isVoiceMsg(m.text)) b.append(document.createTextNode(m.text));
       if (m.voice && m.voice.url) {
         const au = el("audio", "msg-voice");
@@ -761,6 +772,28 @@ function renderChat() {
         timeRow.prepend(tick);
       }
       b.append(timeRow);
+      // Answering one message: a tap on the message, and a swipe to the right for
+      // a thumb. The swipe gives up as soon as the finger moves vertically, so it
+      // can never take over a scroll.
+      b.addEventListener("click", (e) => {
+        if (e.target.closest("button, audio, a")) return;
+        setMsgReply(m);
+      });
+      let sx = 0, sy = 0, tracking = false;
+      b.addEventListener("touchstart", (e) => {
+        const t = e.touches && e.touches[0];
+        if (!t) return;
+        sx = t.clientX; sy = t.clientY; tracking = true;
+      }, { passive: true });
+      b.addEventListener("touchmove", (e) => {
+        if (!tracking) return;
+        const t = e.touches && e.touches[0];
+        if (!t) return;
+        const dx = t.clientX - sx, dy = t.clientY - sy;
+        if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) { tracking = false; return; }
+        if (dx > 60 && Math.abs(dy) < 25) { tracking = false; setMsgReply(m); }
+      }, { passive: true });
+      b.addEventListener("touchend", () => { tracking = false; }, { passive: true });
       const del = el("button", "msg-del", "مسح من عندي");
       del.type = "button";
       del.addEventListener("click", async () => {
@@ -916,6 +949,41 @@ on("#msg-voice", "click", async () => {
   catch (ex) { mvReset(); mvStatus("مفيش إذن للتسجيل من المتصفح."); }
 });
 
+/* ------------------- answering one message in a chat -------------------- */
+// A reply stores the id of the message it answers and a short copy of it, so the
+// quote still reads if that message is deleted later. When the original is gone
+// from this person's view, the quote says so instead of showing nothing.
+function msgPreview(m) {
+  if (!m) return "";
+  if (m.voice && m.voice.url) return "🎙️ رسالة صوتية · " + (m.voice.secs || 0) + " ثانية";
+  if (m.image) return "📷 صورة";
+  return String(m.text || "").slice(0, 90);
+}
+
+function setMsgReply(m) {
+  if (!m) return;
+  const mine = m.senderId === state.user?.uid;
+  state.replyMsg = {
+    id: m.id,
+    preview: msgPreview(m),
+    from: mine ? "رسالتك" : otherName(state.chatOther)
+  };
+  const chip = $("#msg-reply-chip");
+  const txt = $("#msg-reply-text");
+  if (txt) txt.textContent = "بترد على " + state.replyMsg.from + ": " + state.replyMsg.preview.slice(0, 50);
+  if (chip) chip.hidden = false;
+  const input = $("#msg-input");
+  if (input) input.focus();
+}
+
+function clearMsgReply() {
+  state.replyMsg = null;
+  const chip = $("#msg-reply-chip");
+  if (chip) chip.hidden = true;
+}
+
+on("#msg-reply-cancel", "click", () => clearMsgReply());
+
 on("#msg-form", "submit", async (e) => {
   e.preventDefault();
   const input = $("#msg-input");
@@ -924,6 +992,7 @@ on("#msg-form", "submit", async (e) => {
   input.value = "";
   $("#msg-submit").disabled = true;
   const pickedVoice = state.msgVoice;
+  const pickedReply = state.replyMsg;
   state.msgVoice = null;
   mvStatus("", false);
   const picked = state.msgImage;
@@ -936,11 +1005,13 @@ on("#msg-form", "submit", async (e) => {
     await sendMessage(state.chatId, state.chatOther, text, {
       [state.user.uid]: state.user.displayName || "مستخدم",
       [state.chatOther]: otherName(state.chatOther)
-    }, image, pickedVoice);
+    }, image, pickedVoice, pickedReply);
+    clearMsgReply();
     chatNotice("");
   } catch (ex) {
     input.value = text;
     if (pickedVoice) { state.msgVoice = pickedVoice; mvStatus("التسجيل لسه جاهز. جرّب الإرسال تاني."); }
+    if (pickedReply) { state.replyMsg = pickedReply; const c = $("#msg-reply-chip"); if (c) c.hidden = false; }
     // "Missing or insufficient permissions" is what the server says for a
     // blocked pair, and it is also what it says when something else is wrong.
     // Either way the person is told only that this message did not go through
@@ -1268,6 +1339,7 @@ function show(screen) {
 }
 
 function stopWatching() {
+  if (state.followUnsub) { try { state.followUnsub(); } catch {} state.followUnsub = null; }
   if (state.notifUnsub) { state.notifUnsub(); state.notifUnsub = null; }
   if (state.voteUnsub) { try { state.voteUnsub(); } catch {} state.voteUnsub = null; }
   state.unsubs.forEach((u) => { try { u(); } catch {} });
@@ -1803,6 +1875,26 @@ function renderOwnerBar() {
   const p = state.post;
   if (!p || !state.user) return;
   if (p.authorId !== state.user.uid) {
+    // Following a discussion that is not yours: one button, and a notification
+    // when someone comments on it. The state comes from the follow document, so
+    // it reads the same on every device.
+    const fb2 = el("button", null, "تابع النقاش");
+    fb2.type = "button";
+    const paint = (on) => {
+      fb2.textContent = on ? "متابع · إلغاء" : "تابع النقاش";
+      fb2.setAttribute("aria-pressed", on ? "true" : "false");
+    };
+    paint(false);
+    if (state.followUnsub) { try { state.followUnsub(); } catch {} state.followUnsub = null; }
+    state.followUnsub = watchPostFollow(p.id, state.user.uid, paint);
+    fb2.addEventListener("click", async () => {
+      const on = fb2.getAttribute("aria-pressed") !== "true";
+      fb2.disabled = true;
+      try { await setPostFollow(p.id, state.user.uid, on); paint(on); toast(on ? "هيجيلك تنبيه لما حد يعلّق." : "بطّلت متابعة النقاش."); }
+      catch (ex) { toast(ex?.message || "مش عارف أغيّر المتابعة"); }
+      finally { fb2.disabled = false; }
+    });
+    box.append(fb2);
     const rp = el("button", null, "إبلاغ عن النقاش");
     rp.type = "button";
     rp.addEventListener("click", () => openReport({
@@ -2393,6 +2485,15 @@ on("#comment-form", "submit", async (e) => {
       } else if (post.authorId && post.authorId !== state.user?.uid && state.users[post.authorId]) {
         notify(post.authorId, { ...payload, type: "comment", targetId: post.id });
       }
+      // Everyone following this discussion hears about it too, except the author
+      // and the person writing. The list is capped: a notification is a write,
+      // and a popular discussion must not turn one comment into hundreds.
+      postFollowers(post.id, 20).then((ids) => {
+        ids.forEach((uid) => {
+          if (uid === state.user?.uid || uid === post.authorId) return;
+          notify(uid, { ...payload, type: "follow", targetId: post.id });
+        });
+      }).catch(() => {});
     }
     input.value = "";
     cvReset();
@@ -2895,6 +2996,7 @@ function notifText(n) {
   if (n.type === "like") return `${who} عمل لايك على نقاشك${n.postTitle ? ": " + n.postTitle : ""}`;
   if (n.type === "comment") return `${who} علّق على نقاشك${n.postTitle ? ": " + n.postTitle : ""}`;
   if (n.type === "reply") return `${who} رد على تعليقك`;
+  if (n.type === "follow") return `${who} علّق على نقاش بتتابعه${n.postTitle ? ": " + n.postTitle : ""}`;
   if (n.type === "follow") return `${who} بقى يتابعك`;
   return "تنبيه";
 }
