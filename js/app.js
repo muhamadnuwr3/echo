@@ -2908,6 +2908,30 @@ function renderProfileMusic(u) {
   if (!box) return;
   box.innerHTML = "";
   const m = u && u.music;
+  // A song he uploaded is a file: it plays from the card itself, looped, and it
+  // stays on the page because it is a profile field, not a story.
+  if (m && m.path) {
+    box.hidden = false;
+    const head = el("div", "music-head");
+    head.append(el("span", "music-note", "♪"));
+    head.append(el("div", "music-title", "أغنية على الصورة · " + (m.label || "من الملف")));
+    const play = el("button", "btn ghost music-play", "شغّل");
+    play.type = "button";
+    head.append(play);
+    box.append(head);
+    const audio = document.createElement("audio");
+    audio.src = `https://res.cloudinary.com/vf3oiu7u/video/upload/${m.path}`;
+    audio.loop = true;
+    audio.controls = true;
+    audio.style.width = "100%";
+    audio.style.marginTop = "8px";
+    box.append(audio);
+    play.addEventListener("click", () => {
+      if (audio.paused) { audio.play().catch(() => {}); play.textContent = "اقفل"; }
+      else { audio.pause(); play.textContent = "شغّل"; }
+    });
+    return;
+  }
   if (!m || !m.embed) { box.hidden = true; return; }
   box.hidden = false;
   const head = el("div", "music-head");
@@ -4608,6 +4632,17 @@ function openStory(s) {
   }
   if (s.text) card.append(el("div", null, s.text));
   // The song is a link, never a copy: it opens where it lives.
+  if (s.song && s.song.path) {
+    const audio = document.createElement("audio");
+    audio.src = `https://res.cloudinary.com/vf3oiu7u/video/upload/${s.song.path}`;
+    audio.loop = true;
+    audio.autoplay = true;
+    audio.controls = true;
+    audio.style.width = "100%";
+    audio.style.marginTop = "8px";
+    card.append(audio);
+    audio.play().catch(() => {});
+  }
   if (s.music && s.music.url) {
     const song = el("a", "story-song", "♪ " + (s.music.label || "أغنية"));
     song.href = s.music.url;
