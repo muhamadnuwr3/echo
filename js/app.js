@@ -19,7 +19,7 @@ import {
   sendVerification, refreshVerification,
   watchStories, addStory, deleteStory, watchRooms, createRoom, watchRoom, watchRoomMessages, sendRoomMessage, setRoomClosed,
   watchBookmarks, setBookmark, fetchPostsByIds, watchVotes, castVote, watchPrefs, savePrefs,
-  deleteAccountData, deleteAuthAccount, reauthenticate,
+  deleteAccountData, deleteAuthAccount, reauthenticate, isGoogleUser, reauthenticateGoogle,
   signInWithGoogle, finishGoogleRedirect
 } from "./api.js";
 import { generateSummary, aiEnabled, askDiscussion, translateText } from "./ai.js";
@@ -3513,7 +3513,38 @@ window.addEventListener("hashchange", () => {
 
 // A Google redirect lands back here with the credential waiting. It is read once,
 // and a failure is shown on the sign-in screen rather than swallowed.
-finishGoogleRedirect().catch((ex) => {
+finishGoogleRedirect().then((user) => {
+  // A Google re-auth for account deletion comes back through a redirect when
+  // the popup was blocked. The person already ticked the box, and the sign-in
+  // succeeded, so the flow continues where it stopped. If the session has not
+  // landed yet it waits a moment for it, and gives up rather than guessing.
+  let pending = null;
+  try { pending = localStorage.getItem(DELETE_AFTER_GOOGLE); } catch {}
+  if (!pending) return;
+  if (user && user.uid !== pending) {
+    try { localStorage.removeItem(DELETE_AFTER_GOOGLE); } catch {}
+    const note = $("#auth-google-note");
+    if (note) { note.hidden = false; note.textContent = "الحساب اللي اخترته مش نفس حساب إيكو. اختار نفس الحساب."; }
+    return;
+  }
+  let tries = 0;
+  const resume = () => {
+    if (!state.user || state.user.uid !== pending) {
+      if (tries++ < 20) { setTimeout(resume, 400); return; }
+      return;
+    }
+    try { localStorage.removeItem(DELETE_AFTER_GOOGLE); } catch {}
+    const mod = $("#delete-modal");
+    const ack = $("#delete-ack");
+    const cbtn = $("#delete-confirm");
+    if (ack) ack.checked = true;
+    if (cbtn) cbtn.disabled = false;
+    if (mod) mod.hidden = false;
+    runAccountDeletion();
+  };
+  resume();
+}).catch((ex) => {
+  try { localStorage.removeItem(DELETE_AFTER_GOOGLE); } catch {}
   const note = $("#auth-google-note");
   if (note) { note.hidden = false; note.textContent = "جوجل رجع من غير ما يكمّل الدخول. جرّب تاني."; }
   console.warn("google redirect:", ex && ex.code);
@@ -4271,7 +4302,10 @@ function openDeleteAccount() {
   const errBox = $("#delete-error");
   if (errBox) errBox.textContent = "";
   const passRow = $("#delete-pass-row");
+  const googleRow = $("#delete-google-row");
   if (passRow) passRow.hidden = true;
+  // A Google account has no password: showing it a password box is a dead end.
+  if (googleRow) googleRow.hidden = !isGoogleUser();
   const pass = $("#delete-pass");
   if (pass) pass.value = "";
   mod.hidden = false;
@@ -4339,9 +4373,15 @@ async function runAccountDeletion() {
     console.warn("account deletion failed:", code, ex && ex.message);
     if (code === "auth/requires-recent-login") {
       // Firebase wants a fresh sign-in before it will delete the account.
-      if (passField) { passField.hidden = false; }
-      const pi = $("#delete-pass"); if (pi) pi.focus();
-      if (errBox) errBox.textContent = "جوجل محتاج يتأكد إنك انت. اكتب باسوردك تحت وندوس حذف تاني، وهنكمّل من غير ما نمسح حاجة تانية.";
+      const googleRow = $("#delete-google-row");
+      if (isGoogleUser()) {
+        if (googleRow) googleRow.hidden = false;
+        if (errBox) errBox.textContent = "جوجل محتاج يتأكد إنك انت قبل الحذف. دوس «تأكيد بحساب جوجل وكمّل» تحت. مفيش حاجة اتمسحت لحد دلوقتي.";
+      } else {
+        if (passField) { passField.hidden = false; }
+        const pi = $("#delete-pass"); if (pi) pi.focus();
+        if (errBox) errBox.textContent = "جوجل محتاج يتأكد إنك انت. اكتب باسوردك تحت وندوس حذف تاني، وهنكمّل من غير ما نمسح حاجة تانية.";
+      }
     } else if (errBox) {
       errBox.textContent = (ex && ex.message) || "الحذف مامشيش. جرّب تاني.";
     }
@@ -4374,6 +4414,43 @@ on("#delete-reauth", "click", async () => {
   } finally {
     btn.disabled = false;
     btn.textContent = "تأكيد الباسورد وكمّل";
+  }
+});
+
+// The Google way to prove it is you. Nothing is deleted unless the re-auth
+// actually succeeded: a cancelled popup and a different account both stop here.
+const DELETE_AFTER_GOOGLE = "echo_delete_after_google";
+
+on("#delete-google", "click", async () => {
+  const errBox = $("#delete-error");
+  const btn = $("#delete-google");
+  if (!state.user) return;
+  const ackBox = $("#delete-ack");
+  if (!ackBox || !ackBox.checked) {
+    if (errBox) errBox.textContent = "علّم على المربع الأول إنك فاهم إن ده مش بيترجع.";
+    return;
+  }
+  if (errBox) errBox.textContent = "";
+  btn.disabled = true;
+  btn.textContent = "بنتأكد من جوجل…";
+  try { localStorage.setItem(DELETE_AFTER_GOOGLE, state.user.uid); } catch {}
+  try {
+    const r = await withTimeout(reauthenticateGoogle(), 120000, "التأكد من حساب جوجل");
+    if (r && r.redirected) return; // the page is leaving for Google and back
+    try { localStorage.removeItem(DELETE_AFTER_GOOGLE); } catch {}
+    btn.textContent = "تمام، كمّل الحذف";
+    await runAccountDeletion();
+  } catch (ex) {
+    try { localStorage.removeItem(DELETE_AFTER_GOOGLE); } catch {}
+    const code = (ex && ex.code) || "";
+    let msg = "جوجل مارجعش تأكيد إنك انت. مفيش حاجة اتمسحت. جرّب تاني.";
+    if (code === "auth/user-mismatch") msg = "الحساب اللي اخترته مش نفس حساب إيكو. اختار نفس الحساب.";
+    else if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") msg = "اتلغى التأكيد. مفيش حاجة اتمسحت.";
+    if (errBox) errBox.textContent = msg;
+    console.warn("google re-auth for deletion failed:", code);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "تأكيد بحساب جوجل وكمّل";
   }
 });
 

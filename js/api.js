@@ -13,7 +13,7 @@ import {
   getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
   signInWithEmailAndPassword, signOut, updateProfile,
   sendEmailVerification, reload, deleteUser,
-  reauthenticateWithCredential, EmailAuthProvider,
+  reauthenticateWithCredential, reauthenticateWithPopup, reauthenticateWithRedirect, EmailAuthProvider,
   GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
@@ -1386,5 +1386,33 @@ export async function reauthenticate(password) {
   if (!u || !u.email) throw new Error("مفيش حساب مسجّل");
   const cred = EmailAuthProvider.credential(u.email, password);
   await reauthenticateWithCredential(u, cred);
+}
+
+// A Google account has no password to type, so asking for one is a door that
+// can never open. The fresh sign-in has to come from Google itself.
+export function isGoogleUser() {
+  const u = auth.currentUser;
+  return Boolean(u && (u.providerData || []).some((p) => p.providerId === "google.com"));
+}
+
+// Picking a different account here is refused by Firebase with
+// auth/user-mismatch, and the caller says so instead of continuing. A blocked
+// popup falls back to the redirect, which lands back on this page and is picked
+// up by finishGoogleRedirect.
+export async function reauthenticateGoogle() {
+  const u = auth.currentUser;
+  if (!u) throw new Error("مفيش حساب مسجّل");
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  try {
+    await reauthenticateWithPopup(u, provider);
+    return { redirected: false };
+  } catch (e) {
+    if (e && (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment")) {
+      await reauthenticateWithRedirect(u, provider);
+      return { redirected: true };
+    }
+    throw e;
+  }
 }
 
