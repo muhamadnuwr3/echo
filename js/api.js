@@ -1170,19 +1170,23 @@ export function watchRoomMessages(id, cb) {
     (err) => { console.error(err); cb([]); });
 }
 
-export async function sendRoomMessage(id, text) {
+export async function sendRoomMessage(id, text, isOwner) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const ref = doc(collection(db, "rooms", id, "messages"));
-  const batch = writeBatch(db);
-  batch.set(ref, {
+  // The message is written on its own, never batched with the room document.
+  // lastAt on the room is owner-only in the rules, so putting both in one batch
+  // meant the whole write was refused for everybody except the person who
+  // opened the room: a room only its owner could speak in.
+  await setDoc(ref, {
     authorId: u.uid,
     authorName: u.displayName || "مستخدم",
     text: String(text || "").trim().slice(0, 1000),
     createdAt: serverTimestamp()
   });
-  batch.update(doc(db, "rooms", id), { lastAt: serverTimestamp() });
-  await batch.commit();
+  if (!isOwner) return;
+  try { await updateDoc(doc(db, "rooms", id), { lastAt: serverTimestamp() }); }
+  catch (e) { console.warn("room lastAt not updated", e && e.code); }
 }
 
 export async function setRoomClosed(id, closed) {

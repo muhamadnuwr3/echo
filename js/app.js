@@ -4725,7 +4725,8 @@ on("#room-form", "submit", async (e) => {
   const text = input.value.trim();
   if (!text || !state.roomId) return;
   input.value = "";
-  try { await sendRoomMessage(state.roomId, text); }
+  const roomOwner = Boolean(state.room && state.user && state.room.ownerId === state.user.uid);
+  try { await sendRoomMessage(state.roomId, text, roomOwner); }
   catch (ex) { toast(ex?.message || "الرسالة مامشيت"); }
 });
 
