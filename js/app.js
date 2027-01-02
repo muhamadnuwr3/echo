@@ -4574,6 +4574,15 @@ function renderStories() {
     b.setAttribute("aria-label", "قصة " + (s.authorName || "مستخدم"));
     const ring = el("div", "ring", (s.authorName || "؟").trim()[0] || "؟");
     ring.style.background = s.color || "#7c3aed";
+    if (s.image) {
+      storage.read(s.image).then((src) => {
+        if (!src) return;
+        ring.textContent = "";
+        ring.style.backgroundImage = `url(${src})`;
+        ring.style.backgroundSize = "cover";
+        ring.style.backgroundPosition = "center";
+      }).catch(() => {});
+    }
     b.append(ring, el("div", "who", s.authorName || "مستخدم"));
     b.addEventListener("click", () => openStory(s));
     strip.append(b);
@@ -4585,7 +4594,30 @@ function openStory(s) {
   view.style.background = "rgba(6,4,12,.86)";
   const card = el("div", "story-card");
   card.style.background = s.color || "#7c3aed";
-  card.append(el("div", null, s.text || ""));
+  // The picture he attached sits on the card, above his words, exactly as the
+  // app shows it.
+  if (s.image) {
+    const img = el("img", "story-photo");
+    img.alt = "صورة على القصة";
+    img.style.width = "100%";
+    img.style.borderRadius = "12px";
+    img.style.marginBottom = "10px";
+    img.style.objectFit = "cover";
+    storage.read(s.image).then((src) => { if (src) img.src = src; }).catch(() => {});
+    card.append(img);
+  }
+  if (s.text) card.append(el("div", null, s.text));
+  // The song is a link, never a copy: it opens where it lives.
+  if (s.music && s.music.url) {
+    const song = el("a", "story-song", "♪ " + (s.music.label || "أغنية"));
+    song.href = s.music.url;
+    song.target = "_blank";
+    song.rel = "noopener";
+    song.style.display = "inline-block";
+    song.style.marginTop = "8px";
+    song.style.color = "inherit";
+    card.append(song);
+  }
   const meta = el("div", "meta", (s.authorName || "مستخدم") + " · " + timeAgo(s.createdAt));
   card.append(meta);
   const close = el("button", "story-close", "×");
@@ -4598,15 +4630,61 @@ function openStory(s) {
 }
 
 on("#story-cancel", "click", () => { $("#story-modal").hidden = true; });
+// The picture and the song are chosen before the story is published, and both
+// show on the card the same way they show in the app: the picture at the top,
+// the song as a line under the words.
+let storyPhoto = null;
+on("#story-photo", "change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const st = $("#story-photo-status");
+  st.textContent = "بنجهّز الصورة…";
+  try {
+    const res = await storage.preview(file, "story");
+    if (!res.dataUrl || res.bytes > storage.LIMITS.story.maxBytes) {
+      st.textContent = `الصورة كبيرة أوي. الحد ${storage.LIMITS.story.label}.`;
+      storyPhoto = null;
+      $("#story-photo-row").hidden = true;
+      return;
+    }
+    $("#story-photo-preview").src = res.dataUrl;
+    $("#story-photo-row").hidden = false;
+    storyPhoto = file;
+    st.textContent = "الصورة جاهزة";
+  } catch (err) {
+    storyPhoto = null;
+    st.textContent = "مش عارف أقرا الصورة دي.";
+  }
+});
+on("#story-photo-remove", "click", () => {
+  storyPhoto = null;
+  $("#story-photo").value = "";
+  $("#story-photo-preview").src = "";
+  $("#story-photo-row").hidden = true;
+  $("#story-photo-status").textContent = "";
+});
+
 on("#story-save", "click", async () => {
   const text = $("#story-text").value.trim();
-  if (!text) return;
+  const musicRaw = ($("#story-music").value || "").trim();
+  const music = musicRaw ? parseMusicLink(musicRaw) : null;
+  const musicStatus = $("#story-music-status");
+  if (music && music.error) { musicStatus.textContent = music.error; return; }
+  if (!text && !storyPhoto) return;
   const btn = $("#story-save");
   btn.disabled = true;
   try {
-    await addStory({ text, color: $("#story-color").value });
+    const image = storyPhoto ? await storage.put(state.user.uid, "story", storyPhoto) : null;
+    await addStory({ text, color: $("#story-color").value, image, music: music && !music.empty ? music : null });
     $("#story-modal").hidden = true;
     $("#story-text").value = "";
+    $("#story-music").value = "";
+    musicStatus.textContent = "";
+    storyPhoto = null;
+    $("#story-photo").value = "";
+    $("#story-photo-preview").src = "";
+    $("#story-photo-row").hidden = true;
+    $("#story-photo-status").textContent = "";
   } catch (ex) {
     toast(ex?.message || "مش عارف أنشر القصة");
   } finally { btn.disabled = false; }

@@ -37,7 +37,10 @@ export const LIMITS = {
   thumb: { maxBytes: 20 * 1024,  width: 96,   height: 96,  targetBytes: 9 * 1024,   label: "٢٠ كيلوبايت" },
   // a picture sent in a private message: shrunk on the device, and fitted inside
   // the box rather than cropped, so nothing the sender chose is cut off
-  chat:  { maxBytes: 400 * 1024, width: 1280, height: 1280, targetBytes: 200 * 1024, fit: true, label: "٤٠٠ كيلوبايت" }
+  chat:  { maxBytes: 400 * 1024, width: 1280, height: 1280, targetBytes: 200 * 1024, fit: true, label: "٤٠٠ كيلوبايت" },
+  // the picture on a story: as wide as the card it sits on, and the same ceiling
+  // as a picture in a message so a story stays cheap on a phone connection
+  story: { maxBytes: 400 * 1024, width: 1080, height: 1080, targetBytes: 250 * 1024, fit: true, label: "٤٠٠ كيلوبايت" }
 };
 
 function loadImg(src) {

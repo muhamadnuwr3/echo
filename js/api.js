@@ -1118,18 +1118,24 @@ export function watchStories(cb) {
   }, (err) => { console.error(err); cb([]); });
 }
 
-export async function addStory({ text, color }) {
+export async function addStory({ text, color, image, music }) {
   const u = auth.currentUser;
   if (!u) throw new Error("سجّل دخولك الأول");
   const ref = doc(collection(db, "stories"));
-  await setDoc(ref, {
+  const body = {
     authorId: u.uid,
     authorName: u.displayName || "مستخدم",
     text: String(text || "").slice(0, 280),
     color: String(color || "#7c3aed").slice(0, 20),
     createdAt: serverTimestamp(),
     expiresAt: Timestamp.fromMillis(Date.now() + 24 * 3600 * 1000)
-  });
+  };
+  // A story may carry one picture and one song link, the same two the app puts
+  // on it: the picture is the descriptor storage.js returns, the song is a link
+  // that stays where it lives.
+  if (image) body.image = image;
+  if (music) body.music = { url: music.url, host: music.host, label: music.label };
+  await setDoc(ref, body);
   return ref.id;
 }
 
